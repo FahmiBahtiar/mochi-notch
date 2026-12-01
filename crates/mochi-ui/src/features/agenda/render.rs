@@ -118,7 +118,8 @@ pub(crate) fn draw_agenda_page(
 
     let col_w = cal_w / 7.0;
     let wd_y = cal_y + 21.0;
-    let base_sun = NaiveDate::from_ymd_opt(2026, 11, 22).unwrap();
+    let base_sun =
+        today - chrono::Duration::days(i64::from(today.weekday().num_days_from_sunday()));
     for d in 0..7 {
         let lbl = app
             .lang

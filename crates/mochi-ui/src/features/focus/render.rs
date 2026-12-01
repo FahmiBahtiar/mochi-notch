@@ -209,9 +209,10 @@ pub(crate) fn draw_focus_page(
     let arc_op = if app.focus.is_paused() { 0.4 } else { 1.0 };
     surf.draw_ellipse(fx + 56.0, ring_y + 56.0, 53.0, 53.0, TRACK, 6.0);
     let prog = app.focus.progress(&app.store.data.settings);
-    if let Some(arc) = factories.build_arc_geometry(prog, 112.0, 6.0) {
+    if let Some(arc) = factories.build_arc_geometry(prog, 112.0, 6.0)
+        && let Ok(ag) = arc.cast::<ID2D1Geometry>()
+    {
         surf.set_transform(Matrix3x2::translation(fx, ring_y));
-        let ag: ID2D1Geometry = arc.cast().unwrap();
         surf.draw_geometry(
             &ag,
             TEXT_PRIMARY.with_alpha(arc_op),

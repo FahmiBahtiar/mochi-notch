@@ -24,7 +24,7 @@ pub(crate) fn draw_media_page(
     ph: f32,
     interactive: bool,
 ) {
-    if let Some(ref media) = app.media_state.clone() {
+    if let Some(ref media) = app.media_state {
         let has_lyrics = app.lyrics.is_some();
         let mx = px + 24.0;
         let mw = if has_lyrics {
@@ -35,7 +35,7 @@ pub(crate) fn draw_media_page(
         let art_x = mx;
         let art_y = py + (136.0 - 108.0) / 2.0;
         surf.fill_rounded_rect(art_x, art_y, 108.0, 108.0, 16.0, 16.0, SURFACE);
-        if let Some(ref frame) = app.artwork_frame.clone()
+        if let Some(ref frame) = app.artwork_frame
             && let Some(bmp) = surf.get_or_upload_image(app.artwork_id, frame)
             && let Some(rgeom) = rounded_rect_geom(factories, art_x, art_y, 108.0, 108.0, 16.0)
         {
@@ -317,7 +317,7 @@ pub(crate) fn draw_media_page(
             );
         }
 
-        if let Some(ref lyrics) = app.lyrics.clone() {
+        if let Some(ref lyrics) = app.lyrics {
             let div_x = mx + mw + 16.0;
             let div_y = py + 8.0;
             let div_h = (ph - 24.0).max(20.0);

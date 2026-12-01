@@ -100,7 +100,7 @@ pub(crate) fn draw_compact_view(
 
     if show_left
         && has_art
-        && let Some(ref frame) = app.artwork_frame.clone()
+        && let Some(ref frame) = app.artwork_frame
     {
         if let Some(bmp) = surf.get_or_upload_image(app.artwork_id, frame) {
             let ay = (h - 20.0) / 2.0;
@@ -111,8 +111,14 @@ pub(crate) fn draw_compact_view(
             }
         }
     } else if show_left && show_clock_companion {
-        let anim = app.clock_companion.clone();
-        draw_companion_sprite(factories, surf, &anim, inner_x, (h - 20.0) / 2.0, 20.0);
+        draw_companion_sprite(
+            factories,
+            surf,
+            &app.clock_companion,
+            inner_x,
+            (h - 20.0) / 2.0,
+            20.0,
+        );
     }
 
     let (text_x, text_w) = if inner_w >= 2.0 * (side + gap) + 24.0 {

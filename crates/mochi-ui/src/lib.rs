@@ -1,3 +1,4 @@
+mod async_tasks;
 pub mod d2d;
 pub mod features;
 pub mod render;

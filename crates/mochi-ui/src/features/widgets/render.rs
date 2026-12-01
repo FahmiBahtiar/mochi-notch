@@ -372,8 +372,9 @@ pub(crate) fn draw_icon_view(
             let scale = ms / 24.0;
             let m = Matrix3x2::scale(scale, scale) * Matrix3x2::translation(mx, my);
             surf.set_transform(m);
-            let g: ID2D1Geometry = factories.pointer_geom.cast().unwrap();
-            surf.fill_geometry(&g, TEXT_PRIMARY);
+            if let Ok(g) = factories.pointer_geom.cast::<ID2D1Geometry>() {
+                surf.fill_geometry(&g, TEXT_PRIMARY);
+            }
             surf.set_transform(Matrix3x2::identity());
         }
         "mark:codex" => {

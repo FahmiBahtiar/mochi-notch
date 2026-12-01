@@ -102,7 +102,7 @@ pub(crate) fn draw_clipboard_page(
             if ry + row_h < cy || ry > cy + list_h {
                 continue;
             }
-            let item = app.clipboard_items[i].clone();
+            let item = &app.clipboard_items[i];
             let card_h = row_h - 4.0;
             let card_y = ry + 2.0;
             let selected = i == app.clipboard_selected;
@@ -393,8 +393,8 @@ pub(crate) fn draw_clipboard_page(
     let rx = div_x + 14.0;
     let rw = (cx + cw - rx).max(140.0);
 
-    let selected_item = app.clipboard_items.get(app.clipboard_selected).cloned();
-    let header_label = if let Some(ref item) = selected_item {
+    let selected_item = app.clipboard_items.get(app.clipboard_selected);
+    let header_label = if let Some(item) = selected_item {
         let time_s = format!("{:02}:{:02}", item.at.hour(), item.at.minute());
         format!("{} · {time_s}", item.subtitle)
     } else {
@@ -474,7 +474,7 @@ pub(crate) fn draw_clipboard_page(
         None,
     );
 
-    if let Some(ref item) = selected_item {
+    if let Some(item) = selected_item {
         if let Some(ref dec) = item.decoded
             && let Some(bmp) = surf.get_or_upload_image(item.image_id, dec)
         {

@@ -1,0 +1,450 @@
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, IsWindowVisible, KillTimer, PostMessageW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE,
+    SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_TRANSPARENT,
+};
+use windows_core::PCWSTR;
+
+use mochi_winrt::monitors::Monitors;
+use mochi_winrt::native::{get_cursor_pos, to_wide, trim_working_set};
+
+use crate::render::render_notch;
+use crate::state::{EXPANDED_WIDE, HoverTarget};
+
+use super::{TIMER_HOVER_WATCH, TIMER_MAIN, WM_SYNC_CLICK_THROUGH, WindowHost};
+
+pub(super) fn refresh_display_cache(host: &mut WindowHost) {
+    let Ok(mut app) = host.app.try_borrow_mut() else {
+        return;
+    };
+    let mon = app.store.data.settings.monitor.clone();
+    let disp = Monitors::resolve(mon.as_deref(), app.lang);
+    let scale = Monitors::scale_at(disp.x + disp.width / 2, disp.y);
+    app.display_dip_width = f64::from(disp.width) / scale.max(0.5);
+    host.cached_disp = disp;
+    host.cached_scale = scale;
+    host.last_monitor_setting = mon;
+}
+
+pub(super) fn render_and_present(host: &mut WindowHost) {
+    if host.rendering {
+        return;
+    }
+    let Ok((win_w, win_h, visible, settled_compact)) = host.app.try_borrow().map(|app| {
+        (
+            app.window_w,
+            app.window_h,
+            app.is_visible(),
+            !app.animating && !app.expanded,
+        )
+    }) else {
+        return;
+    };
+    if !visible {
+        if host.was_visible {
+            host.was_visible = false;
+            // SAFETY: Hiding notch window when fullscreen/locked/hidden.
+            unsafe {
+                let _ = ShowWindow(host.hwnd, SW_HIDE);
+            }
+            trim_working_set();
+        }
+        let _ = apply_click_through_from_cursor(host);
+        return;
+    }
+    if !host.was_visible {
+        host.was_visible = true;
+        // SAFETY: Showing notch window without activating.
+        unsafe {
+            let _ = ShowWindow(host.hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    let disp = &host.cached_disp;
+    let scale = host.cached_scale;
+    let pw = (win_w * scale).round() as i32;
+    let ph = (win_h * scale).round() as i32;
+    let px = disp.x + (disp.width - pw) / 2;
+    let py = disp.y;
+
+    host.rendering = true;
+    let render_start = host.perf_bench.as_ref().map(|_| Instant::now());
+    host.last_pos = (px, py, pw, ph);
+    host.last_scale = scale;
+    host.surface.ensure_size(pw, ph, scale);
+    if settled_compact {
+        host.surface.shrink_to_fit(pw, ph);
+    }
+    if host.surface.begin_draw() {
+        if let Ok(mut app) = host.app.try_borrow_mut() {
+            app.window_screen_origin = (px, py);
+            app.window_scale = scale;
+            host.hits = render_notch(&mut app, &host.factories, &mut host.surface);
+            app.dirty = false;
+        }
+        host.surface.end_draw();
+        host.surface.present_layered(host.hwnd, px, py);
+        if let Some(ref mut pb) = host.perf_bench {
+            pb.renders += 1;
+            if let Some(t0) = render_start {
+                pb.render_work_us = pb
+                    .render_work_us
+                    .saturating_add(t0.elapsed().as_micros() as u64);
+            }
+        }
+    }
+    host.rendering = false;
+    let _ = apply_click_through_from_cursor(host);
+}
+
+pub(super) fn host_cursor_pos(host: &WindowHost) -> Option<(i32, i32)> {
+    host.app
+        .try_borrow()
+        .ok()
+        .and_then(|a| a.bench_cursor_px)
+        .or_else(get_cursor_pos)
+}
+
+struct ClickThroughEval {
+    entered: bool,
+    left: bool,
+    target: HoverTarget,
+    dip: Option<(f32, f32)>,
+    in_drag_approach: bool,
+    drag_proximity: f64,
+    clear_drag_approach: bool,
+}
+
+fn cursor_dip(host: &WindowHost) -> Option<(f32, f32)> {
+    let (sx, sy) = host_cursor_pos(host)?;
+    let mut pt = POINT { x: sx, y: sy };
+    // SAFETY: Converting screen cursor coordinates to client coordinates.
+    unsafe {
+        let _ = ScreenToClient(host.hwnd, &raw mut pt);
+    }
+    let scale = host.last_scale.max(0.5) as f32;
+    Some((pt.x as f32 / scale, pt.y as f32 / scale))
+}
+
+fn set_click_through(host: &mut WindowHost, transparent: bool) {
+    if host.click_through == transparent {
+        return;
+    }
+    host.click_through = transparent;
+    let hwnd = host.hwnd;
+    // SAFETY: `hwnd` is a valid layered window owned by this UI thread; `WM_NCCALCSIZE`/`WM_WINDOWPOS*` bypass `&mut WindowHost`.
+    unsafe {
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = if transparent {
+            cur | (WS_EX_TRANSPARENT.0 as isize)
+        } else {
+            cur & !(WS_EX_TRANSPARENT.0 as isize)
+        };
+        if next != cur {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_FRAMECHANGED
+                    | SWP_NOREDRAW,
+            );
+        }
+    }
+}
+
+pub(super) fn update_hover_watch_timer(
+    host: &mut WindowHost,
+    near_notch: bool,
+    cursor_moved: bool,
+) {
+    host.last_hover_near = near_notch;
+    let desired = if host.click_through && host.was_visible {
+        if !cursor_moved {
+            if near_notch { 250 } else { 0 }
+        } else if near_notch {
+            33
+        } else {
+            160
+        }
+    } else {
+        0
+    };
+    if host.hover_watch_ms == desired {
+        return;
+    }
+    host.hover_watch_ms = desired;
+    // SAFETY: `host.hwnd` is valid on the UI thread.
+    unsafe {
+        if desired == 0 {
+            let _ = KillTimer(Some(host.hwnd), TIMER_HOVER_WATCH);
+        } else {
+            let _ = SetTimer(Some(host.hwnd), TIMER_HOVER_WATCH, desired, None);
+        }
+    }
+}
+
+pub(super) fn update_main_timer(host: &mut WindowHost) {
+    let desired = host.app.try_borrow().map_or(250, |app| {
+        if !app.is_visible() {
+            1000
+        } else if app.expanded
+            || app.hud_active
+            || app.news_active
+            || app.hover_deadline.is_some()
+            || app.pinned_until.is_some()
+            || app.focus.state == crate::state::FocusState::Running
+            || app.undo.is_some()
+            || app.clipboard_copied_until.is_some()
+            || app.store_dirty_at.is_some()
+            || app.bench.is_some()
+        {
+            250
+        } else {
+            500
+        }
+    });
+    if host.main_timer_ms == desired {
+        return;
+    }
+    host.main_timer_ms = desired;
+    // SAFETY: `host.hwnd` is valid on the UI thread.
+    unsafe {
+        let _ = SetTimer(Some(host.hwnd), TIMER_MAIN, desired, None);
+    }
+}
+
+pub(super) fn schedule_click_through_sync(host: &mut WindowHost) {
+    if !host.click_through && !host.sync_pending {
+        host.sync_pending = true;
+        // SAFETY: Posting deferred sync avoids re-entrant `SetWindowPos` inside `WM_NCHITTEST`.
+        unsafe {
+            let _ = PostMessageW(Some(host.hwnd), WM_SYNC_CLICK_THROUGH, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn apply_click_through_from_cursor(host: &mut WindowHost) -> ClickThroughEval {
+    if !host.was_visible {
+        let prev = host.click_through;
+        set_click_through(host, true);
+        update_hover_watch_timer(host, false, false);
+        return ClickThroughEval {
+            entered: false,
+            left: !prev,
+            target: HoverTarget::None,
+            dip: None,
+            in_drag_approach: false,
+            drag_proximity: 0.0,
+            clear_drag_approach: false,
+        };
+    }
+
+    let Some((x, y)) = cursor_dip(host) else {
+        let prev = host.click_through;
+        set_click_through(host, true);
+        update_hover_watch_timer(host, false, false);
+        return ClickThroughEval {
+            entered: false,
+            left: !prev,
+            target: HoverTarget::None,
+            dip: None,
+            in_drag_approach: false,
+            drag_proximity: 0.0,
+            clear_drag_approach: false,
+        };
+    };
+
+    let Ok((seeking, drop_hinting, win_w, notch_w, notch_h, was_approaching)) =
+        host.app.try_borrow().map(|app| {
+            (
+                app.seeking,
+                app.drop_hinting,
+                app.window_w as f32,
+                app.width.value.max(120.0) as f32,
+                app.height.value.max(30.0) as f32,
+                app.drag_approaching,
+            )
+        })
+    else {
+        return ClickThroughEval {
+            entered: false,
+            left: false,
+            target: HoverTarget::None,
+            dip: Some((x, y)),
+            in_drag_approach: false,
+            drag_proximity: 0.0,
+            clear_drag_approach: false,
+        };
+    };
+
+    let cx = win_w * 0.5;
+    let ole_drag = is_ole_drag_active();
+    let catch_half_w = notch_w * 0.5 + 36.0;
+    let catch_h = notch_h + 44.0;
+    let in_drag_catch = ole_drag && (x - cx).abs() <= catch_half_w && (0.0..=catch_h).contains(&y);
+    let in_drag_approach =
+        ole_drag && !in_drag_catch && (x - cx).abs() <= 280.0 && (0.0..=120.0).contains(&y);
+    let drag_proximity = if in_drag_approach {
+        let dx = ((x - cx).abs() - catch_half_w).max(0.0);
+        let dy = (y - catch_h).max(0.0);
+        let dist = (dx * dx + dy * dy).sqrt();
+        (1.0 - f64::from(dist) / 140.0).clamp(0.18, 1.0)
+    } else {
+        0.0
+    };
+    let clear_drag_approach = was_approaching && !in_drag_approach && !in_drag_catch;
+
+    let target = host.hits.hit_test(x, y);
+    let in_drop_target =
+        drop_hinting && ((x - cx).abs() <= 380.0 && (0.0..=EXPANDED_WIDE.1 as f32).contains(&y));
+    let should_capture = seeking || in_drop_target || in_drag_catch || target != HoverTarget::None;
+    let near_notch = ole_drag
+        || ((x - cx).abs() <= notch_w * 0.5 + 80.0 && (-8.0..=notch_h + 60.0).contains(&y));
+
+    let prev = host.click_through;
+    set_click_through(host, !should_capture);
+    update_hover_watch_timer(host, near_notch, true);
+
+    ClickThroughEval {
+        entered: prev && !host.click_through,
+        left: !prev && host.click_through,
+        target,
+        dip: Some((x, y)),
+        in_drag_approach,
+        drag_proximity,
+        clear_drag_approach,
+    }
+}
+
+pub(super) fn sync_click_through(host: &mut WindowHost) {
+    let eval = apply_click_through_from_cursor(host);
+    let mut need_render = false;
+    if let Ok(mut app) = host.app.try_borrow_mut() {
+        if eval.in_drag_approach
+            && let Some((x, y)) = eval.dip
+        {
+            app.on_drag_approach(
+                (f64::from(x), f64::from(y)),
+                eval.drag_proximity,
+                Some(&host.factories),
+            );
+        } else if eval.clear_drag_approach {
+            app.clear_drag_approach(Some(&host.factories));
+        }
+
+        if eval.entered
+            && let Some((x, y)) = eval.dip
+        {
+            app.cursor_dip = (f64::from(x), f64::from(y));
+            let prev = app.hover;
+            app.hover = eval.target;
+            if eval.target != HoverTarget::None {
+                if app.expanded {
+                    app.hover_deadline = None;
+                    app.pending_expand = false;
+                } else if eval.target == HoverTarget::Bubble {
+                    if app.pending_expand {
+                        app.hover_deadline = None;
+                        app.pending_expand = false;
+                    }
+                } else if prev == HoverTarget::None || prev == HoverTarget::Bubble {
+                    app.pinned_until = None;
+                    app.pending_expand = true;
+                    app.hover_from = get_cursor_pos().unwrap_or((0, 0));
+                    app.hover_deadline = Some(
+                        Instant::now()
+                            + Duration::from_millis(
+                                app.store.data.settings.hover_delay_ms.max(0) as u64
+                            ),
+                    );
+                }
+            }
+            if app.hover != prev {
+                app.dirty = true;
+            }
+        } else if eval.left && app.hover != HoverTarget::None {
+            app.hover = HoverTarget::None;
+            app.peeking = false;
+            if app.expanded
+                && !app.seeking
+                && app.task_input.is_empty()
+                && !app.agent_prompt_focused
+                && app.agent_prompt_input.is_empty()
+            {
+                app.pending_expand = false;
+                app.hover_deadline = Some(Instant::now() + Duration::from_millis(350));
+            } else if !app.expanded {
+                app.hover_deadline = None;
+            }
+            app.dirty = true;
+        }
+        need_render = app.dirty;
+    }
+    if need_render {
+        render_and_present(host);
+    }
+}
+
+pub(super) fn is_mouse_button_down() -> bool {
+    // SAFETY: GetAsyncKeyState has no preconditions.
+    unsafe {
+        GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0
+    }
+}
+
+pub(super) fn is_ole_drag_active() -> bool {
+    static SYS_DRAG_IMAGE: OnceLock<Vec<u16>> = OnceLock::new();
+    if !is_mouse_button_down() {
+        return false;
+    }
+    let cls = SYS_DRAG_IMAGE.get_or_init(|| to_wide("SysDragImage"));
+    // SAFETY: Checking `SysDragImage` window visibility with static NUL-terminated UTF-16 class name.
+    unsafe {
+        let Ok(drag_hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) else {
+            return false;
+        };
+        !drag_hwnd.is_invalid() && IsWindowVisible(drag_hwnd).as_bool()
+    }
+}
+
+pub(super) fn sync_drag_approach(host: &mut WindowHost) {
+    let approaching = host.app.try_borrow().is_ok_and(|a| a.drag_approaching);
+    if !approaching {
+        return;
+    }
+    let still_inside = if is_ole_drag_active() {
+        if let Some((sx, sy)) = get_cursor_pos() {
+            let mut pt = POINT { x: sx, y: sy };
+            // SAFETY: Converting screen cursor position to client coordinates.
+            unsafe {
+                let _ = ScreenToClient(host.hwnd, &raw mut pt);
+            }
+            let scale = host.last_scale.max(0.5);
+            let x = f64::from(pt.x) / scale;
+            let y = f64::from(pt.y) / scale;
+            let cx = host.app.try_borrow().map_or(322.0, |a| a.window_w * 0.5);
+            (x - cx).abs() <= 290.0 && (-4.0..=125.0).contains(&y)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !still_inside && let Ok(mut app) = host.app.try_borrow_mut() {
+        app.clear_drag_approach(Some(&host.factories));
+    }
+}

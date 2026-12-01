@@ -1,4 +1,4 @@
-use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 
 use mochi_winrt::calendar::CalendarEvent;
 use mochi_winrt::strings::{fmt1, fmt2};
@@ -81,7 +81,7 @@ impl NotchApp {
             .iter()
             .filter(|e| {
                 if e.all_day {
-                    e.end > today.and_hms_opt(0, 0, 0).unwrap()
+                    e.end > today.and_time(NaiveTime::MIN)
                 } else {
                     e.end > cutoff
                 }
