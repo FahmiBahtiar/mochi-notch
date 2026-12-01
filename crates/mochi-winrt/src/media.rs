@@ -63,7 +63,7 @@ pub struct MediaSnapshot {
 pub struct MediaService {
     snapshot: Arc<Mutex<MediaSnapshot>>,
     simulated: Arc<Mutex<bool>>,
-    cmd_tx: std::sync::mpsc::Sender<MediaCommand>,
+    cmd_tx: std::sync::mpsc::SyncSender<MediaCommand>,
 }
 
 impl MediaService {
@@ -73,7 +73,7 @@ impl MediaService {
             next_source: None,
         }));
         let simulated = Arc::new(Mutex::new(false));
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<MediaCommand>();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<MediaCommand>(128);
 
         let snap_bg = Arc::clone(&snapshot);
         let sim_bg = Arc::clone(&simulated);
@@ -108,15 +108,15 @@ impl MediaService {
     }
 
     pub fn toggle_play_pause(&self) {
-        let _ = self.cmd_tx.send(MediaCommand::TogglePlayPause);
+        let _ = self.cmd_tx.try_send(MediaCommand::TogglePlayPause);
     }
 
     pub fn next(&self) {
-        let _ = self.cmd_tx.send(MediaCommand::Next);
+        let _ = self.cmd_tx.try_send(MediaCommand::Next);
     }
 
     pub fn previous(&self) {
-        let _ = self.cmd_tx.send(MediaCommand::Previous);
+        let _ = self.cmd_tx.try_send(MediaCommand::Previous);
     }
 
     pub fn seek(&self, position_secs: f64) {
@@ -126,15 +126,15 @@ impl MediaService {
             cur.position_secs = position_secs;
             cur.position_updated_at = Instant::now();
         }
-        let _ = self.cmd_tx.send(MediaCommand::Seek(position_secs));
+        let _ = self.cmd_tx.try_send(MediaCommand::Seek(position_secs));
     }
 
     pub fn switch_to_next(&self) {
-        let _ = self.cmd_tx.send(MediaCommand::SwitchToNext);
+        let _ = self.cmd_tx.try_send(MediaCommand::SwitchToNext);
     }
 
     pub fn remove_current(&self) {
-        let _ = self.cmd_tx.send(MediaCommand::RemoveCurrent);
+        let _ = self.cmd_tx.try_send(MediaCommand::RemoveCurrent);
     }
 
     pub fn simulate(
@@ -211,7 +211,7 @@ fn read_thumbnail_bytes(
 fn run_media_loop(
     snapshot: Arc<Mutex<MediaSnapshot>>,
     simulated: Arc<Mutex<bool>>,
-    cmd_tx: std::sync::mpsc::Sender<MediaCommand>,
+    cmd_tx: std::sync::mpsc::SyncSender<MediaCommand>,
     cmd_rx: std::sync::mpsc::Receiver<MediaCommand>,
     on_change: Arc<dyn Fn() + Send + Sync>,
 ) {
@@ -224,12 +224,12 @@ fn run_media_loop(
 
     let tx_cur = cmd_tx.clone();
     let _ = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-        let _ = tx_cur.send(MediaCommand::Refresh);
+        let _ = tx_cur.try_send(MediaCommand::Refresh);
         Ok(())
     }));
     let tx_ses = cmd_tx.clone();
     let _ = manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-        let _ = tx_ses.send(MediaCommand::Refresh);
+        let _ = tx_ses.try_send(MediaCommand::Refresh);
         Ok(())
     }));
 
@@ -241,7 +241,7 @@ fn run_media_loop(
     let mut last_thumb_key: Option<(String, String, String)> = None;
     let mut cached_thumb: Option<Vec<u8>> = None;
 
-    let _ = cmd_tx.send(MediaCommand::Refresh);
+    let _ = cmd_tx.try_send(MediaCommand::Refresh);
 
     while let Ok(cmd) = cmd_rx.recv() {
         if simulated.lock().is_ok_and(|g| *g) {
@@ -295,7 +295,7 @@ fn run_media_loop(
                         choice.choose(&id);
                     }
                 }
-                let _ = cmd_tx.send(MediaCommand::Refresh);
+                let _ = cmd_tx.try_send(MediaCommand::Refresh);
             }
             MediaCommand::RemoveCurrent => {
                 if let Some(cur) = &active_session
@@ -304,7 +304,7 @@ fn run_media_loop(
                     choice.seen(&id, is_playing(cur));
                     choice.remove(&id);
                 }
-                let _ = cmd_tx.send(MediaCommand::Refresh);
+                let _ = cmd_tx.try_send(MediaCommand::Refresh);
             }
             MediaCommand::Refresh => {
                 let sessions = list_sessions(&manager);
@@ -314,18 +314,18 @@ fn run_media_loop(
                     {
                         let tx1 = cmd_tx.clone();
                         let _ = s.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                            let _ = tx1.send(MediaCommand::Refresh);
+                            let _ = tx1.try_send(MediaCommand::Refresh);
                             Ok(())
                         }));
                         let tx2 = cmd_tx.clone();
                         let _ = s.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                            let _ = tx2.send(MediaCommand::Refresh);
+                            let _ = tx2.try_send(MediaCommand::Refresh);
                             Ok(())
                         }));
                         let tx3 = cmd_tx.clone();
                         let _ =
                             s.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                                let _ = tx3.send(MediaCommand::Refresh);
+                                let _ = tx3.try_send(MediaCommand::Refresh);
                                 Ok(())
                             }));
                     }

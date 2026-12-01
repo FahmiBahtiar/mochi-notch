@@ -25,11 +25,11 @@ use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumWindows, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetIconInfo, GetWindow,
-    GetWindowLongW, GetWindowThreadProcessId, HWND_TOPMOST, ICONINFO, IsIconic, IsWindow,
-    IsWindowVisible, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    DestroyIcon, EnumWindows, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetIconInfo,
+    GetWindow, GetWindowLongW, GetWindowThreadProcessId, HWND_TOPMOST, ICONINFO, IsIconic,
+    IsWindow, IsWindowVisible, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos,
+    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows_core::{BOOL, PCWSTR};
 
@@ -110,6 +110,9 @@ pub fn set_capture_exclusion(hwnd: HWND, exclude: bool) -> bool {
 }
 
 pub fn focus_host_window(handle: i64, pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
     let hwnd = HWND(handle as isize as *mut _);
     // SAFETY: Win32 window validation and foreground calls accept any HWND safely.
     unsafe {
@@ -234,6 +237,12 @@ fn send_key_chord(mods: &[VIRTUAL_KEY], key: VIRTUAL_KEY) {
     }
 }
 
+fn is_foreground_hwnd(handle: i64) -> bool {
+    let target = HWND(handle as isize as *mut _);
+    // SAFETY: `GetForegroundWindow` has no preconditions.
+    unsafe { GetForegroundWindow() == target }
+}
+
 pub fn trigger_vscode_chat_action(window: Option<(i64, i32)>, action: VsCodeChatAction) {
     std::thread::spawn(move || {
         let target = window
@@ -246,6 +255,9 @@ pub fn trigger_vscode_chat_action(window: Option<(i64, i32)>, action: VsCodeChat
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(70));
+        if !is_foreground_hwnd(handle) {
+            return;
+        }
         match action {
             VsCodeChatAction::OpenChat => {
                 send_key_chord(&[VK_CONTROL, VK_MENU], VK_I);
@@ -253,7 +265,9 @@ pub fn trigger_vscode_chat_action(window: Option<(i64, i32)>, action: VsCodeChat
             VsCodeChatAction::NewChat => {
                 send_key_chord(&[VK_CONTROL, VK_MENU], VK_I);
                 std::thread::sleep(std::time::Duration::from_millis(90));
-                send_key_chord(&[VK_CONTROL], VK_L);
+                if is_foreground_hwnd(handle) {
+                    send_key_chord(&[VK_CONTROL], VK_L);
+                }
             }
             VsCodeChatAction::StopAgent => {
                 send_key_chord(&[VK_MENU], VK_BACK);
@@ -263,12 +277,21 @@ pub fn trigger_vscode_chat_action(window: Option<(i64, i32)>, action: VsCodeChat
                 if trimmed.is_empty() {
                     return;
                 }
-                crate::agent_setup::copy_text_to_clipboard(trimmed);
+                let prev_clip = crate::clipboard::read_clipboard_payload();
+                crate::clipboard::write_transient_clipboard_text(trimmed);
                 send_key_chord(&[VK_CONTROL, VK_MENU], VK_I);
                 std::thread::sleep(std::time::Duration::from_millis(130));
-                send_key_chord(&[VK_CONTROL], VK_V);
-                std::thread::sleep(std::time::Duration::from_millis(60));
-                send_key_chord(&[], VK_RETURN);
+                if is_foreground_hwnd(handle) {
+                    send_key_chord(&[VK_CONTROL], VK_V);
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    if is_foreground_hwnd(handle) {
+                        send_key_chord(&[], VK_RETURN);
+                    }
+                }
+                if let Some((_, prev)) = prev_clip {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    let _ = crate::clipboard::write_clipboard_payload(&prev);
+                }
             }
         }
     });
@@ -278,7 +301,9 @@ pub fn send_terminal_interrupt(handle: i64, pid: i32) {
     std::thread::spawn(move || {
         if focus_host_window(handle, pid) {
             std::thread::sleep(std::time::Duration::from_millis(70));
-            send_key_chord(&[VK_CONTROL], VK_C);
+            if is_foreground_hwnd(handle) {
+                send_key_chord(&[VK_CONTROL], VK_C);
+            }
         }
     });
 }

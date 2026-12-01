@@ -4,12 +4,13 @@ use std::path::Path;
 
 use url::Url;
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
-    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetTimeouts,
 };
 use windows_core::PCWSTR;
 
@@ -103,11 +104,24 @@ pub fn http_request(
     }
     let _req_guard = WinHttpHandle(req);
 
+    let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+    // SAFETY: `req` is valid and `policy` is a 4-byte DWORD option value.
+    unsafe {
+        let _ = WinHttpSetOption(Some(req), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy));
+    }
+
     for (k, v) in headers {
+        if k.chars().any(|c| c == '\r' || c == '\n') || v.chars().any(|c| c == '\r' || c == '\n') {
+            return Err("Invalid header".to_string());
+        }
         let line = to_wide(&format!("{k}: {v}\r\n"));
-        // SAFETY: `req` and `line` are valid; `-1` tells WinHTTP to compute length from NUL.
-        unsafe {
-            let _ = WinHttpAddRequestHeaders(req, &line[..line.len() - 1], 0x2000_0000);
+        // SAFETY: `req` and `line` are valid; slice excludes trailing NUL.
+        if unsafe {
+            WinHttpAddRequestHeaders(req, &line[..line.len() - 1], WINHTTP_ADDREQ_FLAG_ADD)
+        }
+        .is_err()
+        {
+            return Err("WinHttpAddRequestHeaders failed".to_string());
         }
     }
 
@@ -127,7 +141,7 @@ pub fn http_request(
     let mut status = 0u32;
     let mut status_len = std::mem::size_of::<u32>() as u32;
     // SAFETY: `req` is valid and `status` is a 4-byte u32.
-    let _ = unsafe {
+    if unsafe {
         WinHttpQueryHeaders(
             req,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -136,27 +150,37 @@ pub fn http_request(
             &raw mut status_len,
             std::ptr::null_mut(),
         )
-    };
+    }
+    .is_err()
+    {
+        return Err("WinHttpQueryHeaders failed".to_string());
+    }
 
+    const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
     let mut out = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
     loop {
         let mut avail = 0u32;
         // SAFETY: `req` is valid.
         if unsafe { WinHttpQueryDataAvailable(req, &raw mut avail) }.is_err() || avail == 0 {
             break;
         }
-        let mut chunk = vec![0u8; avail as usize];
+        let remaining = MAX_HTTP_BODY_BYTES.saturating_sub(out.len());
+        if remaining == 0 {
+            return Err("HTTP response exceeded size limit".to_string());
+        }
+        let to_read = (avail as usize).min(chunk.len()).min(remaining) as u32;
         let mut read = 0u32;
-        // SAFETY: `req` is valid and `chunk` has `avail` bytes.
-        if unsafe { WinHttpReadData(req, chunk.as_mut_ptr().cast(), avail, &raw mut read) }.is_err()
+        // SAFETY: `req` is valid and `chunk` has at least `to_read` bytes.
+        if unsafe { WinHttpReadData(req, chunk.as_mut_ptr().cast(), to_read, &raw mut read) }
+            .is_err()
             || read == 0
         {
             break;
         }
         out.extend_from_slice(&chunk[..read as usize]);
-        // Cap response body at 32 MB to prevent OOM on malicious/broken servers.
-        if out.len() > 32 * 1024 * 1024 {
-            break;
+        if out.len() >= MAX_HTTP_BODY_BYTES && (avail as usize) > (read as usize) {
+            return Err("HTTP response exceeded size limit".to_string());
         }
     }
 
@@ -293,10 +317,19 @@ fn download_stream(
         }
 
         for (k, v) in headers {
+            if k.chars().any(|c| c == '\r' || c == '\n')
+                || v.chars().any(|c| c == '\r' || c == '\n')
+            {
+                return Err("Invalid header".to_string());
+            }
             let line = to_wide(&format!("{k}: {v}\r\n"));
             // SAFETY: `req` and `line` are valid.
-            unsafe {
-                let _ = WinHttpAddRequestHeaders(req, &line[..line.len() - 1], 0x2000_0000);
+            if unsafe {
+                WinHttpAddRequestHeaders(req, &line[..line.len() - 1], WINHTTP_ADDREQ_FLAG_ADD)
+            }
+            .is_err()
+            {
+                return Err("WinHttpAddRequestHeaders failed".to_string());
             }
         }
 
@@ -312,7 +345,7 @@ fn download_stream(
         let mut status = 0u32;
         let mut status_len = std::mem::size_of::<u32>() as u32;
         // SAFETY: `req` is valid and `status` is a 4-byte u32.
-        let _ = unsafe {
+        if unsafe {
             WinHttpQueryHeaders(
                 req,
                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -321,7 +354,11 @@ fn download_stream(
                 &raw mut status_len,
                 std::ptr::null_mut(),
             )
-        };
+        }
+        .is_err()
+        {
+            return Err("WinHttpQueryHeaders failed".to_string());
+        }
 
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let loc = query_location_header(req).ok_or("Redirect missing Location header")?;
@@ -335,16 +372,17 @@ fn download_stream(
         }
 
         let mut total = 0usize;
+        let mut chunk = [0u8; 64 * 1024];
         loop {
             let mut avail = 0u32;
             // SAFETY: `req` is valid.
             if unsafe { WinHttpQueryDataAvailable(req, &raw mut avail) }.is_err() || avail == 0 {
                 break;
             }
-            let mut chunk = vec![0u8; avail as usize];
+            let to_read = (avail as usize).min(chunk.len()) as u32;
             let mut read = 0u32;
-            // SAFETY: `req` is valid and `chunk` has `avail` bytes.
-            if unsafe { WinHttpReadData(req, chunk.as_mut_ptr().cast(), avail, &raw mut read) }
+            // SAFETY: `req` is valid and `chunk` has at least `to_read` bytes.
+            if unsafe { WinHttpReadData(req, chunk.as_mut_ptr().cast(), to_read, &raw mut read) }
                 .is_err()
                 || read == 0
             {
@@ -411,11 +449,23 @@ pub fn url_encode(s: &str) -> String {
 
 pub fn is_safe_external_url(url: &str) -> bool {
     let trimmed = url.trim();
+    if trimmed.chars().any(char::is_control) {
+        return false;
+    }
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("ms-settings:") {
-        return trimmed.len() > "ms-settings:".len() && !trimmed.chars().any(char::is_control);
+        return trimmed.len() > "ms-settings:".len();
     }
-    Url::parse(trimmed).is_ok_and(|u| matches!(u.scheme(), "https" | "http"))
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => parsed.host_str().is_some(),
+        "http" => parsed.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]" || h == "::1"
+        }),
+        _ => false,
+    }
 }
 
 pub fn is_safe_local_path(path: &str) -> bool {
@@ -483,10 +533,13 @@ mod tests {
     use super::{is_safe_external_url, is_safe_local_path};
 
     #[test]
-    fn external_url_allows_only_http_https_and_ms_settings() {
+    fn external_url_allows_only_https_loopback_http_and_ms_settings() {
         assert!(is_safe_external_url("https://meet.google.com/abc-defg-hij"));
         assert!(is_safe_external_url("http://127.0.0.1:8080/cb"));
+        assert!(is_safe_external_url("http://localhost:3000/cb"));
+        assert!(is_safe_external_url("http://[::1]:8080/cb"));
         assert!(is_safe_external_url("ms-settings:notifications"));
+        assert!(!is_safe_external_url("http://example.com/insecure"));
         assert!(!is_safe_external_url("file:///C:/Windows/System32/cmd.exe"));
         assert!(!is_safe_external_url("ms-msdt:/id PCWDiagnostic"));
         assert!(!is_safe_external_url("javascript:alert(1)"));

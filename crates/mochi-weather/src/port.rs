@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use chrono::{Duration, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use serde_json::Value;
 
 #[derive(Debug, Clone)]
@@ -60,9 +60,7 @@ pub fn parse_dt(s: &str) -> Option<NaiveDateTime> {
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M"))
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
-        .or_else(|_| {
-            NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_hms_opt(0, 0, 0).unwrap())
-        })
+        .or_else(|_| NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_time(NaiveTime::MIN)))
         .ok()
 }
 
@@ -123,7 +121,7 @@ pub fn parse_weather_report(root: &Value, now: NaiveDateTime) -> Option<ParsedWe
                 .and_then(Value::as_array),
         )
     {
-        let hour = now.date().and_hms_opt(now.hour(), 0, 0).unwrap();
+        let hour = now.date().and_hms_opt(now.hour(), 0, 0).unwrap_or(now);
         let window_end = now + Duration::hours(2);
         let count = times.len().min(chances.len());
         for i in 0..count {

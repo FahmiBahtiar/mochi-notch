@@ -31,7 +31,7 @@ use windows_core::{GUID, Interface, PCWSTR, Ref, implement};
 
 use crate::native::to_wide;
 use crate::paths::{Glyphs, HudKind, HudMessage};
-use crate::strings::Language;
+use crate::strings::{Language, LiveLanguage};
 
 // PKEY_AudioEndpoint_FormFactor {1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E}, pid 0
 const PKEY_AUDIO_ENDPOINT_FORM_FACTOR: PROPERTYKEY = PROPERTYKEY {
@@ -187,14 +187,18 @@ enum AudioCmd {
 }
 
 pub struct AudioService {
-    cmd_tx: std::sync::mpsc::Sender<AudioCmd>,
+    cmd_tx: std::sync::mpsc::SyncSender<AudioCmd>,
     mic_muted: Arc<AtomicBool>,
     mic_apps: Arc<Mutex<Vec<String>>>,
 }
 
 impl AudioService {
-    pub fn start(lang: Language, on_event: Arc<dyn Fn(AudioEvent) + Send + Sync>) -> Self {
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<AudioCmd>();
+    pub fn start(
+        lang: impl Into<LiveLanguage>,
+        on_event: Arc<dyn Fn(AudioEvent) + Send + Sync>,
+    ) -> Self {
+        let lang = lang.into();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<AudioCmd>(128);
         let mic_muted = Arc::new(AtomicBool::new(false));
         let mic_apps = Arc::new(Mutex::new(Vec::new()));
 
@@ -229,17 +233,17 @@ impl AudioService {
     }
 
     pub fn toggle_mic_mute(&self) {
-        let _ = self.cmd_tx.send(AudioCmd::ToggleMicMute);
+        let _ = self.cmd_tx.try_send(AudioCmd::ToggleMicMute);
     }
 
     pub fn refresh_mic_apps(&self) {
-        let _ = self.cmd_tx.send(AudioCmd::RefreshMicApps);
+        let _ = self.cmd_tx.try_send(AudioCmd::RefreshMicApps);
     }
 }
 
 fn run_audio_loop(
-    lang: Language,
-    cmd_tx: std::sync::mpsc::Sender<AudioCmd>,
+    lang: LiveLanguage,
+    cmd_tx: std::sync::mpsc::SyncSender<AudioCmd>,
     cmd_rx: std::sync::mpsc::Receiver<AudioCmd>,
     mic_muted: Arc<AtomicBool>,
     mic_apps: Arc<Mutex<Vec<String>>>,
@@ -257,13 +261,13 @@ fn run_audio_loop(
     let dev_client: IMMNotificationClient = DeviceNotifyClient {
         on_default_changed: Arc::new(move |flow, role| {
             if flow == eRender && role == eMultimedia {
-                let _ = tx_dev.send(AudioCmd::RebindRender(true));
+                let _ = tx_dev.try_send(AudioCmd::RebindRender(true));
             } else if flow == eCapture && role == eCommunications {
-                let _ = tx_dev.send(AudioCmd::RebindMicMute);
+                let _ = tx_dev.try_send(AudioCmd::RebindMicMute);
             }
         }),
         on_topology_changed: Arc::new(move || {
-            let _ = tx_top.send(AudioCmd::RebindMicDevices);
+            let _ = tx_top.try_send(AudioCmd::RebindMicDevices);
         }),
     }
     .into();
@@ -277,9 +281,9 @@ fn run_audio_loop(
     let mut tracked_sessions: HashMap<String, (IAudioSessionControl2, IAudioSessionEvents)> =
         HashMap::new();
 
-    let _ = cmd_tx.send(AudioCmd::RebindRender(false));
-    let _ = cmd_tx.send(AudioCmd::RebindMicMute);
-    let _ = cmd_tx.send(AudioCmd::RebindMicDevices);
+    let _ = cmd_tx.try_send(AudioCmd::RebindRender(false));
+    let _ = cmd_tx.try_send(AudioCmd::RebindMicMute);
+    let _ = cmd_tx.try_send(AudioCmd::RebindMicDevices);
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
@@ -299,9 +303,10 @@ fn run_audio_loop(
                         unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
                     {
                         let ev_cb = Arc::clone(&on_event);
+                        let lang_cb = lang.clone();
                         let cb: IAudioEndpointVolumeCallback = VolumeCallback {
                             on_notify: Arc::new(move |level, muted| {
-                                ev_cb(AudioEvent::Hud(volume_message(level, muted, lang)));
+                                ev_cb(AudioEvent::Hud(volume_message(level, muted, lang_cb.get())));
                             }),
                         }
                         .into();
@@ -313,7 +318,7 @@ fn run_audio_loop(
                     let changed = render_id.is_some() && render_id != id;
                     render_id = id;
                     if announce && changed {
-                        let (name, headphones) = describe_device(&dev, lang);
+                        let (name, headphones) = describe_device(&dev, lang.get());
                         let mut msg = HudMessage::new(
                             if headphones {
                                 Glyphs::HEADPHONES
@@ -412,7 +417,7 @@ fn run_audio_loop(
                             let tx_s = cmd_tx.clone();
                             let notif: IAudioSessionNotification = SessionCreatedNotify {
                                 on_change: Arc::new(move || {
-                                    let _ = tx_s.send(AudioCmd::RefreshMicApps);
+                                    let _ = tx_s.try_send(AudioCmd::RefreshMicApps);
                                 }),
                             }
                             .into();
@@ -423,7 +428,7 @@ fn run_audio_loop(
                         }
                     }
                 }
-                let _ = cmd_tx.send(AudioCmd::RefreshMicApps);
+                let _ = cmd_tx.try_send(AudioCmd::RefreshMicApps);
             }
             AudioCmd::RefreshMicApps => {
                 let mut seen = std::collections::HashSet::new();
@@ -462,7 +467,7 @@ fn run_audio_loop(
                             let tx_e = cmd_tx.clone();
                             let ev: IAudioSessionEvents = SessionEventsNotify {
                                 on_change: Arc::new(move || {
-                                    let _ = tx_e.send(AudioCmd::RefreshMicApps);
+                                    let _ = tx_e.try_send(AudioCmd::RefreshMicApps);
                                 }),
                             }
                             .into();

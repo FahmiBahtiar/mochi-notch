@@ -365,17 +365,33 @@ impl GoogleAuth {
         )?;
         let doc: Value = serde_json::from_str(&resp.body).map_err(|e| e.to_string())?;
         let mut guard = auth.lock().map_err(|_| "lock".to_string())?;
-        if !(200..300).contains(&resp.status) {
+        guard.apply_refreshed_token_if_matching(&refresh_token, resp.status, &doc)
+    }
+
+    fn apply_refreshed_token_if_matching(
+        &mut self,
+        expected_refresh_token: &str,
+        status: u32,
+        doc: &Value,
+    ) -> Result<String, String> {
+        if self
+            .credential
+            .as_ref()
+            .is_none_or(|c| c.refresh_token != expected_refresh_token)
+            || self.needs_reconnect
+        {
+            return Err("Signed out".to_string());
+        }
+        if !(200..300).contains(&status) {
             let err = doc.get("error").and_then(Value::as_str).unwrap_or("");
             if err == "invalid_grant" {
-                guard.needs_reconnect = true;
-                guard.access_token = None;
+                self.needs_reconnect = true;
+                self.access_token = None;
             }
             return Err(err.to_string());
         }
-        guard.set_access_token(&doc);
-        guard
-            .access_token
+        self.set_access_token(doc);
+        self.access_token
             .clone()
             .ok_or_else(|| "Missing access_token".to_string())
     }
@@ -530,7 +546,8 @@ fn html_escape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::GoogleClient;
+    use super::{GoogleAuth, GoogleClient, GoogleCredential};
+    use std::sync::Mutex;
 
     #[test]
     fn parses_installed_web_and_flat_google_client_json() {
@@ -550,5 +567,59 @@ mod tests {
         assert_eq!(c3.secret, "sec3");
 
         assert!(GoogleClient::parse_json(r#"{"installed":{"client_id":""}}"#).is_none());
+    }
+
+    #[test]
+    fn sign_out_local_clears_tokens_and_blocks_access_token_lookup() {
+        let mut auth = GoogleAuth {
+            credential: Some(GoogleCredential {
+                refresh_token: "rt-1".to_string(),
+                email: "user@example.com".to_string(),
+                scopes: None,
+            }),
+            access_token: Some("at-1".to_string()),
+            access_expires_utc: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            needs_reconnect: false,
+            client: Some(GoogleClient {
+                id: "cid".to_string(),
+                secret: "csec".to_string(),
+            }),
+        };
+        assert!(auth.is_signed_in());
+        let removed = auth.sign_out_local();
+        assert_eq!(removed.as_deref(), Some("rt-1"));
+        assert!(!auth.is_signed_in());
+        assert!(auth.access_token.is_none());
+        let shared = Mutex::new(auth);
+        assert!(GoogleAuth::get_access_token_shared(&shared, false).is_err());
+    }
+
+    #[test]
+    fn stale_refresh_does_not_overwrite_switched_account() {
+        let mut auth = GoogleAuth {
+            credential: Some(GoogleCredential {
+                refresh_token: "rt-new".to_string(),
+                email: "new@example.com".to_string(),
+                scopes: None,
+            }),
+            access_token: Some("at-new".to_string()),
+            access_expires_utc: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            needs_reconnect: false,
+            client: None,
+        };
+        let doc = serde_json::json!({
+            "access_token": "at-old",
+            "expires_in": 3600
+        });
+        let err = auth
+            .apply_refreshed_token_if_matching("rt-old", 200, &doc)
+            .unwrap_err();
+        assert_eq!(err, "Signed out");
+        assert_eq!(auth.access_token.as_deref(), Some("at-new"));
+
+        let ok = auth
+            .apply_refreshed_token_if_matching("rt-new", 200, &doc)
+            .unwrap();
+        assert_eq!(ok, "at-old");
     }
 }

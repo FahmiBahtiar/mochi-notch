@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrayerMethod {
@@ -141,7 +141,7 @@ fn hour_angle_hours(lat_rad: f64, decl: f64, angle_deg: f64) -> f64 {
 
 fn hours_to_dt(date: NaiveDate, hours: f64) -> NaiveDateTime {
     let total_secs = (hours * 3600.0).round() as i64;
-    let base = date.and_hms_opt(0, 0, 0).unwrap();
+    let base = date.and_time(NaiveTime::MIN);
     base + Duration::seconds(total_secs)
 }
 
@@ -234,6 +234,16 @@ pub fn build_prayer_schedule(
     method: PrayerMethod,
 ) -> PrayerSchedule {
     let tz_hours = f64::from(Local::now().offset().local_minus_utc()) / 3600.0;
+    build_prayer_schedule_with_tz(now, lat, lon, tz_hours, method)
+}
+
+pub fn build_prayer_schedule_with_tz(
+    now: NaiveDateTime,
+    lat: f64,
+    lon: f64,
+    tz_hours: f64,
+    method: PrayerMethod,
+) -> PrayerSchedule {
     let today = now.date();
     let (sunrise, times) = compute_day_times(today, lat, lon, tz_hours, method);
     let kinds = [
@@ -315,5 +325,26 @@ mod tests {
         let h = hijri_date_string(date);
         assert!(h.ends_with(" H"));
         assert!(h.contains("1448"));
+    }
+
+    #[test]
+    fn schedule_with_tz_rolls_over_after_isha_and_formats_countdown() {
+        let date = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap();
+        let midday = date.and_time(NaiveTime::from_hms_opt(13, 0, 0).unwrap());
+        let sched_mid =
+            build_prayer_schedule_with_tz(midday, -6.2088, 106.8456, 7.0, PrayerMethod::Kemenag);
+        assert_eq!(sched_mid.next_idx, 2); // Asr
+        assert!(sched_mid.prev_time < midday && midday < sched_mid.next_time);
+
+        let late = date.and_time(NaiveTime::from_hms_opt(23, 30, 0).unwrap());
+        let sched_late =
+            build_prayer_schedule_with_tz(late, -6.2088, 106.8456, 7.0, PrayerMethod::Kemenag);
+        assert_eq!(sched_late.next_idx, 0); // Tomorrow's Fajr
+        assert_eq!(sched_late.next_time.date(), date + Duration::days(1));
+        assert_eq!(
+            format_countdown(late, late + Duration::seconds(3661)),
+            "01:01:01"
+        );
+        assert_eq!(format_hm(late), "23:30");
     }
 }

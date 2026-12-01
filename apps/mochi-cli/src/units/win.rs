@@ -610,3 +610,24 @@ fn read_line_overlapped(pipe: HANDLE, max: usize, deadline: Instant) -> Option<S
     let s = String::from_utf8_lossy(&buf[..length]);
     Some(s.trim_end_matches('\r').to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_helpers_roundtrip_and_stop_at_nul() {
+        let w = to_wide("Mochi");
+        assert_eq!(w.last(), Some(&0));
+        assert_eq!(from_wide_slice(&w), "Mochi");
+        assert_eq!(from_wide_slice(&[b'a' as u16, 0, b'b' as u16]), "a");
+    }
+
+    #[test]
+    fn default_pipe_name_and_missing_pipe_behave_cleanly() {
+        let name = default_pipe_name().expect("default pipe name");
+        assert!(name.starts_with("Mochi."));
+        let missing = format!("Mochi.Test.Missing.{}", std::process::id());
+        assert!(send_activity("{}", Some(&missing), 50).is_none());
+    }
+}

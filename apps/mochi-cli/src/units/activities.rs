@@ -184,6 +184,17 @@ fn enrich_hook_request(
     req_json: &str,
     hw: HostWindow,
 ) -> String {
+    let host = hw.app_name();
+    enrich_hook_request_with_host(agent, payload, req_json, hw, host.as_deref())
+}
+
+fn enrich_hook_request_with_host(
+    agent: &str,
+    payload: Option<&str>,
+    req_json: &str,
+    hw: HostWindow,
+    host: Option<&str>,
+) -> String {
     let Ok(mut doc) = serde_json::from_str::<Value>(req_json) else {
         return req_json.to_string();
     };
@@ -198,7 +209,7 @@ fn enrich_hook_request(
     win.insert("pid".to_string(), json!(hw.pid));
     map.insert("window".to_string(), Value::Object(win));
 
-    if let Some(host) = hw.app_name() {
+    if let Some(host) = host {
         let product = match agent {
             "copilot" => "GitHub Copilot",
             "claude" => "Claude Code",
@@ -218,7 +229,7 @@ fn enrich_hook_request(
                 _ => v.get("cwd").and_then(Value::as_str).map(str::to_string),
             });
         let project = mochi_activities::port::agent_hook_project_name(folder.as_deref());
-        let title = mochi_activities::port::agent_hook_title(product, &project, Some(&host));
+        let title = mochi_activities::port::agent_hook_title(product, &project, Some(host));
         map.insert("title".to_string(), Value::String(title));
     }
     serde_json::to_string(&doc).unwrap_or_else(|_| req_json.to_string())
@@ -254,4 +265,43 @@ fn run_hook(args: &[String]) -> ExitCode {
         let _ = send_activity(&final_req, None, 2000);
     }
     ExitCode::from(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_crlf_line_normalizes_newlines() {
+        let mut buf = Vec::new();
+        write_crlf_line(&mut buf, "a\nb\r\nc");
+        assert_eq!(buf, b"a\r\nb\r\nc\r\n");
+    }
+
+    #[test]
+    fn enrich_hook_request_attaches_window_and_host_title() {
+        let hw = HostWindow {
+            handle: 1234,
+            pid: 5678,
+        };
+        let req = r#"{"op":"set","id":"copilot-1","title":"Mochi"}"#;
+        let payload = r#"{"cwd":"C:\\src\\Mochi"}"#;
+        let out = enrich_hook_request_with_host(
+            "copilot",
+            Some(payload),
+            req,
+            hw,
+            Some("Visual Studio Code"),
+        );
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(doc["window"]["handle"], 1234);
+        assert_eq!(doc["window"]["pid"], 5678);
+        assert_eq!(doc["title"], "Visual Studio Code · Mochi");
+
+        let end_req = r#"{"op":"end","id":"copilot-1"}"#;
+        assert_eq!(
+            enrich_hook_request_with_host("copilot", None, end_req, hw, Some("VS Code")),
+            end_req
+        );
+    }
 }

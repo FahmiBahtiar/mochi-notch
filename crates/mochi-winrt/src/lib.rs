@@ -78,12 +78,29 @@ mod tests {
     #[test]
     fn app_store_recovers_from_corrupt_json() {
         let dir = std::env::temp_dir().join(format!("mochi-store-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("data.json");
         std::fs::write(&file, "{broken").unwrap();
         let store = AppStore::load_from(file.clone());
         assert!(store.recovered_from_damage);
         assert!(file.with_extension("json.bad").exists());
+
+        let schema_bad = dir.join("schema_bad.json");
+        std::fs::write(&schema_bad, r#"{"Settings":"wrong_type"}"#).unwrap();
+        let store2 = AppStore::load_from(schema_bad.clone());
+        assert!(store2.recovered_from_damage);
+        assert!(schema_bad.with_extension("json.bad").exists());
+
+        // Repeated corruption overwrites existing .json.bad cleanly instead of leaving corrupt file behind.
+        std::fs::write(&file, "{broken-again").unwrap();
+        let store3 = AppStore::load_from(file.clone());
+        assert!(store3.recovered_from_damage);
+        assert!(!file.exists());
+        assert_eq!(
+            std::fs::read_to_string(file.with_extension("json.bad")).unwrap(),
+            "{broken-again"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

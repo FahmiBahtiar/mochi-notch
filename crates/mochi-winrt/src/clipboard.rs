@@ -322,3 +322,58 @@ pub fn write_clipboard_payload(payload: &ClipboardPayload) -> Option<u32> {
         None
     }
 }
+
+pub fn write_transient_clipboard_text(text: &str) -> bool {
+    if !open_clipboard_retry() {
+        return false;
+    }
+    let wide = to_wide(text);
+    let bytes = wide.len() * 2;
+    let excl_name = to_wide("ExcludeClipboardContentFromMonitorProcessing");
+    let hist_name = to_wide("CanIncludeInClipboardHistory");
+    // SAFETY: Clipboard is open; setting CF_UNICODETEXT plus exclusion markers so clipboard history ignores transient text.
+    unsafe {
+        let _ = EmptyClipboard();
+        let text_ok = if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            let ptr = GlobalLock(hmem);
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), ptr.cast::<u8>(), bytes);
+                let _ = GlobalUnlock(hmem);
+                if SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(hmem.0))).is_ok() {
+                    true
+                } else {
+                    let _ = GlobalFree(Some(hmem));
+                    false
+                }
+            } else {
+                let _ = GlobalFree(Some(hmem));
+                false
+            }
+        } else {
+            false
+        };
+        if text_ok {
+            let set_dword = |fmt_name: &[u16], val: u32| {
+                let fmt = RegisterClipboardFormatW(PCWSTR(fmt_name.as_ptr()));
+                if fmt != 0
+                    && let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, 4)
+                {
+                    let ptr = GlobalLock(hmem);
+                    if !ptr.is_null() {
+                        *(ptr.cast::<u32>()) = val;
+                        let _ = GlobalUnlock(hmem);
+                        if SetClipboardData(fmt, Some(HANDLE(hmem.0))).is_err() {
+                            let _ = GlobalFree(Some(hmem));
+                        }
+                    } else {
+                        let _ = GlobalFree(Some(hmem));
+                    }
+                }
+            };
+            set_dword(&excl_name, 1);
+            set_dword(&hist_name, 0);
+        }
+        let _ = CloseClipboard();
+        text_ok
+    }
+}

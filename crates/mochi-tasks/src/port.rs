@@ -20,9 +20,7 @@ pub fn parse_dt(s: &str) -> Option<NaiveDateTime> {
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M"))
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
-        .or_else(|_| {
-            NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_hms_opt(0, 0, 0).unwrap())
-        })
+        .or_else(|_| NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_time(NaiveTime::MIN)))
         .ok()
 }
 
@@ -128,7 +126,7 @@ fn set_due_from_google(item: &mut MergedTask, date: Option<NaiveDateTime>) {
         }
         Some(day) => {
             if item.due.map(|d| d.date()) != Some(day.date()) {
-                item.due = Some(day.date().and_hms_opt(0, 0, 0).unwrap());
+                item.due = Some(day.date().and_time(NaiveTime::MIN));
                 item.due_all_day = true;
             }
         }

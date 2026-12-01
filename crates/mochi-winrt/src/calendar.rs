@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Mutex;
 
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime};
 pub use mochi_calendar::port::CalendarEvent;
 use serde_json::Value;
 
@@ -58,16 +58,10 @@ pub fn fetch_calendars_and_events(
     }
     calendars.sort_by(|a, b| b.primary.cmp(&a.primary).then_with(|| a.name.cmp(&b.name)));
 
-    let today = Local::now().date_naive();
-    let from = today.and_hms_opt(0, 0, 0).unwrap();
-    let to = (today + chrono::Duration::days(2))
-        .and_hms_opt(0, 0, 0)
-        .unwrap();
     let time_min = Local::now().format("%Y-%m-%dT00:00:00%:z").to_string();
     let time_max = (Local::now() + chrono::Duration::days(2))
         .format("%Y-%m-%dT00:00:00%:z")
         .to_string();
-    let _ = (from, to);
 
     let mut events = Vec::new();
     let mut seen_keys = HashSet::new();
@@ -114,8 +108,6 @@ pub(crate) fn parse_iso_naive(s: &str) -> Option<NaiveDateTime> {
     }
     NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
-        .or_else(|_| {
-            NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_hms_opt(0, 0, 0).unwrap())
-        })
+        .or_else(|_| NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_time(NaiveTime::MIN)))
         .ok()
 }

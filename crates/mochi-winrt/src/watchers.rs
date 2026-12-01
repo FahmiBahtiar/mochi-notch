@@ -38,7 +38,7 @@ use windows_core::{BSTR, PCWSTR, PWSTR};
 use crate::audio::file_description;
 use crate::native::to_wide;
 use crate::paths::{Glyphs, HudKind, HudMessage};
-use crate::strings::Language;
+use crate::strings::{Language, LiveLanguage};
 
 pub fn create_single_instance_mutex() -> Option<HANDLE> {
     let name = to_wide("Mochi.SingleInstance");
@@ -291,9 +291,10 @@ impl Default for PowerWatcher {
 
 pub fn start_brightness_watcher(
     stop: Arc<AtomicBool>,
-    lang: Language,
+    lang: impl Into<LiveLanguage>,
     on_msg: Arc<dyn Fn(HudMessage) + Send + Sync>,
 ) {
+    let lang = lang.into();
     std::thread::Builder::new()
         .name("mochi-brightness".to_string())
         .stack_size(256 * 1024)
@@ -375,8 +376,10 @@ pub fn start_brightness_watcher(
                         let _ = VariantClear(&raw mut val);
                     }
                     if let Some(level) = parsed {
-                        let mut m =
-                            HudMessage::new(Glyphs::BRIGHTNESS, lang.strings().hud_brightness);
+                        let mut m = HudMessage::new(
+                            Glyphs::BRIGHTNESS,
+                            lang.get().strings().hud_brightness,
+                        );
                         m.value = Some(level.to_string());
                         m.level = Some(f64::from(level) / 100.0);
                         m.kind = HudKind::Brightness;
@@ -390,9 +393,10 @@ pub fn start_brightness_watcher(
 
 pub fn start_network_watcher(
     stop: Arc<AtomicBool>,
-    lang: Language,
+    lang: impl Into<LiveLanguage>,
     on_msg: Arc<dyn Fn(HudMessage, bool) + Send + Sync>,
 ) {
+    let lang = lang.into();
     std::thread::Builder::new()
         .name("mochi-network".to_string())
         .stack_size(256 * 1024)
@@ -439,7 +443,7 @@ pub fn start_network_watcher(
                 let came_back = conn && !prev_conn;
                 prev_conn = conn;
                 prev_name = name.clone();
-                let s = lang.strings();
+                let s = lang.get().strings();
                 let mut msg = if conn {
                     let label = name
                         .filter(|n| !n.is_empty())
@@ -777,5 +781,3 @@ pub fn is_session_locked() -> bool {
     }
     locked
 }
-
-pub fn _unused_mutex_marker(_: &Mutex<()>) {}

@@ -17,6 +17,8 @@ use windows::Win32::Security::Cryptography::{
 const SECRET_ENTROPY: &[u8] = b"Mochi.SecretFile.v1";
 const LEGACY_SECRET_ENTROPY: &[u8] = b"Yata.SecretFile.v1";
 
+static DATA_DIR_MIGRATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
 pub struct AppPaths;
 
 impl AppPaths {
@@ -32,13 +34,20 @@ impl AppPaths {
             .unwrap_or_else(std::env::temp_dir);
         let root = local.join("Mochi");
         if !root.exists() {
-            for legacy_name in ["Yata", "Notch"] {
-                let legacy = local.join(legacy_name);
-                if legacy.exists() {
-                    if fs::rename(&legacy, &root).is_err() {
-                        return legacy;
+            let lock = DATA_DIR_MIGRATION_LOCK.get_or_init(|| Mutex::new(()));
+            let _guard = lock.lock().ok();
+            if !root.exists() {
+                for legacy_name in ["Yata", "Notch"] {
+                    let legacy = local.join(legacy_name);
+                    if legacy.exists() {
+                        if fs::rename(&legacy, &root).is_err() {
+                            if root.exists() {
+                                return root;
+                            }
+                            return legacy;
+                        }
+                        break;
                     }
-                    break;
                 }
             }
         }
@@ -341,17 +350,20 @@ impl AppStore {
                 let data = match mochi_store::port::parse_and_normalize_store(raw) {
                     Ok(d) => d,
                     Err(_) => {
-                        if serde_json::from_str::<serde_json::Value>(raw).is_err() {
-                            let _ = fs::rename(&path, path.with_extension("json.bad"));
-                            return Self {
-                                path,
-                                data: StoreData::default(),
-                                recovered_from_damage: true,
-                                is_new: false,
-                                read_only: false,
-                            };
+                        let bad_path = path.with_extension("json.bad");
+                        let _ = fs::remove_file(&bad_path);
+                        if fs::rename(&path, &bad_path).is_err() {
+                            let ts = Local::now().format("%Y%m%d%H%M%S");
+                            let fallback = path.with_extension(format!("json.{ts}.bad"));
+                            let _ = fs::rename(&path, fallback);
                         }
-                        StoreData::default()
+                        return Self {
+                            path,
+                            data: StoreData::default(),
+                            recovered_from_damage: true,
+                            is_new: false,
+                            read_only: false,
+                        };
                     }
                 };
                 Self {

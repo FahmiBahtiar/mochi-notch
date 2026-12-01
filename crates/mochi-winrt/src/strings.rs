@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
@@ -7,6 +10,39 @@ include!(concat!(env!("OUT_DIR"), "/strings_gen.rs"));
 pub enum Language {
     En,
     Id,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveLanguage(Arc<AtomicU8>);
+
+impl LiveLanguage {
+    pub fn new(lang: Language) -> Self {
+        Self(Arc::new(AtomicU8::new(Self::encode(lang))))
+    }
+
+    pub fn get(&self) -> Language {
+        match self.0.load(Ordering::Relaxed) {
+            1 => Language::Id,
+            _ => Language::En,
+        }
+    }
+
+    pub fn set(&self, lang: Language) {
+        self.0.store(Self::encode(lang), Ordering::Relaxed);
+    }
+
+    fn encode(lang: Language) -> u8 {
+        match lang {
+            Language::En => 0,
+            Language::Id => 1,
+        }
+    }
+}
+
+impl From<Language> for LiveLanguage {
+    fn from(lang: Language) -> Self {
+        Self::new(lang)
+    }
 }
 
 impl Language {
