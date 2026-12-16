@@ -360,7 +360,7 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
             BgEvent::CalendarError(e) => {
                 if let Ok(mut app) = host.app.try_borrow_mut() {
                     app.calendar_fetching = false;
-                    app.calendar_error = Some(e);
+                    app.calendar_error = Some(e.to_string());
                     app.dirty = true;
                 }
             }
@@ -374,7 +374,7 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
                             let ok = app
                                 .google_auth
                                 .lock()
-                                .map_err(|_| "lock".to_string())
+                                .map_err(|_| mochi_winrt::error::GoogleError::LockPoisoned)
                                 .and_then(|mut g| {
                                     g.finish_oauth(
                                         doc,
@@ -390,10 +390,10 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
                                     app.calendar_error = None;
                                     spawn_calendar_refresh(&host.bg_tx, host.hwnd, &mut app);
                                 }
-                                Err(e) => app.calendar_error = Some(e),
+                                Err(e) => app.calendar_error = Some(e.to_string()),
                             }
                         }
-                        Err(e) => app.calendar_error = Some(e),
+                        Err(e) => app.calendar_error = Some(e.to_string()),
                     }
                     app.dirty = true;
                 }
@@ -407,7 +407,7 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
             BgEvent::TasksError(e) => {
                 if let Ok(mut app) = host.app.try_borrow_mut() {
                     app.tasks_syncing = false;
-                    app.tasks_error = Some(e);
+                    app.tasks_error = Some(e.to_string());
                     app.dirty = true;
                 }
             }
@@ -509,7 +509,7 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
                             match launch_silent_installer(&downloaded.installer_path) {
                                 Ok(()) => exit_now = true,
                                 Err(e) => {
-                                    app.update_error = Some(e);
+                                    app.update_error = Some(e.to_string());
                                     let mut msg = HudMessage::new(
                                         Glyphs::BELL,
                                         app.lang.strings().hud_update_failed,
@@ -522,7 +522,7 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
                             }
                         }
                         Err(e) => {
-                            app.update_error = Some(e);
+                            app.update_error = Some(e.to_string());
                             let mut msg =
                                 HudMessage::new(Glyphs::BELL, app.lang.strings().hud_update_failed);
                             msg.warning = true;

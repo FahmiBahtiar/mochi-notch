@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use mochi_winrt::calendar::{CalendarEvent, CalendarInfo, fetch_calendars_and_events};
+use mochi_winrt::error::{GoogleError, UpdateError};
 use mochi_winrt::google::GoogleAuth;
 use mochi_winrt::location::locate_once;
 use mochi_winrt::strings::Language;
@@ -15,7 +16,7 @@ pub(crate) fn spawn_calendar_fetch<F>(
     ids: Option<Vec<String>>,
     on_done: F,
 ) where
-    F: FnOnce(Result<(Vec<CalendarInfo>, Vec<CalendarEvent>), String>) + Send + 'static,
+    F: FnOnce(Result<(Vec<CalendarInfo>, Vec<CalendarEvent>), GoogleError>) + Send + 'static,
 {
     std::thread::spawn(move || {
         let res = fetch_calendars_and_events(&auth, ids.as_deref());
@@ -28,7 +29,7 @@ pub(crate) fn spawn_tasks_fetch<F>(
     preferred_lid: Option<String>,
     on_done: F,
 ) where
-    F: FnOnce(Result<(Vec<TaskListInfo>, String, Vec<RemoteTask>), String>) + Send + 'static,
+    F: FnOnce(Result<(Vec<TaskListInfo>, String, Vec<RemoteTask>), GoogleError>) + Send + 'static,
 {
     std::thread::spawn(move || {
         let res = match fetch_google_task_lists(&auth) {
@@ -37,7 +38,7 @@ pub(crate) fn spawn_tasks_fetch<F>(
                 if let Some(lid) = lid {
                     fetch_google_tasks(&auth, &lid).map(|remote| (lists, lid, remote))
                 } else {
-                    Err("No task list".to_string())
+                    Err(GoogleError::Message("No task list".to_string()))
                 }
             }
             Err(e) => Err(e),
@@ -88,7 +89,7 @@ where
 
 pub(crate) fn spawn_update_install_task<F>(on_done: F)
 where
-    F: FnOnce(Result<DownloadedUpdate, String>) + Send + 'static,
+    F: FnOnce(Result<DownloadedUpdate, UpdateError>) + Send + 'static,
 {
     std::thread::spawn(move || {
         let res = download_and_verify_update(env!("CARGO_PKG_VERSION"));

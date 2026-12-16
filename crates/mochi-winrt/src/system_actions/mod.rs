@@ -182,7 +182,7 @@ fn run_action_loop(
                     match set_radio_state(RadioKind::WiFi, target_on) {
                         Ok(next) => state.wifi = next,
                         Err(e) => {
-                            on_event(SystemActionEvent::Error(e));
+                            on_event(SystemActionEvent::Error(e.to_string()));
                             probe_radios(&mut state);
                         }
                     }
@@ -195,7 +195,7 @@ fn run_action_loop(
                     match set_radio_state(RadioKind::Bluetooth, target_on) {
                         Ok(next) => state.bluetooth = next,
                         Err(e) => {
-                            on_event(SystemActionEvent::Error(e));
+                            on_event(SystemActionEvent::Error(e.to_string()));
                             probe_radios(&mut state);
                         }
                     }

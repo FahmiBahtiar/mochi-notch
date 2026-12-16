@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 
+use crate::error::GoogleError;
 use crate::http::{HttpResponse, http_request, open_url, url_encode};
 use crate::paths::{AppPaths, SecretFile};
 use crate::strings::Language;
@@ -132,7 +133,7 @@ impl OAuthSession {
         self,
         cancel: Arc<AtomicBool>,
         lang: Language,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, GoogleError> {
         let code = wait_for_oauth_code(&self.listener, &self.state, &cancel, lang)?;
         let form = format!(
             "client_id={}&client_secret={}&code={}&code_verifier={}&grant_type=authorization_code&redirect_uri={}",
@@ -149,10 +150,10 @@ impl OAuthSession {
             Some(form.as_bytes()),
             20_000,
         )?;
-        let doc: Value = serde_json::from_str(&resp.body).map_err(|e| e.to_string())?;
+        let doc: Value = serde_json::from_str(&resp.body)?;
         if !(200..300).contains(&resp.status) {
             let err = doc.get("error").and_then(Value::as_str).unwrap_or("error");
-            return Err(err.to_string());
+            return Err(GoogleError::Message(err.to_string()));
         }
         Ok(doc)
     }
@@ -208,14 +209,17 @@ impl GoogleAuth {
         required.iter().all(|r| granted.contains(r))
     }
 
-    pub fn begin_oauth(&mut self, wanted: &[&str], lang: Language) -> Result<OAuthSession, String> {
+    pub fn begin_oauth(
+        &mut self,
+        wanted: &[&str],
+        lang: Language,
+    ) -> Result<OAuthSession, GoogleError> {
         self.reload_client();
-        let client = self
-            .client
-            .as_ref()
-            .ok_or_else(|| lang.strings().google_auth_no_client.to_string())?;
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let client = self.client.as_ref().ok_or_else(|| {
+            GoogleError::Message(lang.strings().google_auth_no_client.to_string())
+        })?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
         let redirect = format!("http://127.0.0.1:{port}");
 
         let verifier = new_pkce_verifier();
@@ -250,12 +254,12 @@ impl GoogleAuth {
         doc: Value,
         wanted: &[&str],
         lang: Language,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, GoogleError> {
         let refresh = doc
             .get("refresh_token")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| lang.strings().google_auth_no_refresh.to_string())?
+            .ok_or_else(|| GoogleError::Message(lang.strings().google_auth_no_refresh.to_string()))?
             .to_string();
         let granted = doc.get("scope").and_then(Value::as_str).unwrap_or("");
         let email = doc
@@ -282,7 +286,7 @@ impl GoogleAuth {
         wanted: &[&str],
         cancel: Arc<AtomicBool>,
         lang: Language,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, GoogleError> {
         let session = self.begin_oauth(wanted, lang)?;
         let doc = session.wait_and_exchange(cancel, lang)?;
         self.finish_oauth(doc, wanted, lang)
@@ -329,19 +333,25 @@ impl GoogleAuth {
     pub fn get_access_token_shared(
         auth: &Mutex<Self>,
         force_refresh: bool,
-    ) -> Result<String, String> {
+    ) -> Result<String, GoogleError> {
         let (client_id, client_secret, refresh_token) = {
-            let guard = auth.lock().map_err(|_| "lock".to_string())?;
+            let guard = auth.lock().map_err(|_| GoogleError::LockPoisoned)?;
             if !force_refresh
                 && let (Some(tok), Some(exp)) = (&guard.access_token, guard.access_expires_utc)
                 && Utc::now() < exp
             {
                 return Ok(tok.clone());
             }
-            let client = guard.client.as_ref().ok_or("No Google client")?;
-            let cred = guard.credential.as_ref().ok_or("Not connected")?;
+            let client = guard
+                .client
+                .as_ref()
+                .ok_or_else(|| GoogleError::Message("No Google client".to_string()))?;
+            let cred = guard
+                .credential
+                .as_ref()
+                .ok_or_else(|| GoogleError::Message("Not connected".to_string()))?;
             if guard.needs_reconnect {
-                return Err("Needs reconnect".to_string());
+                return Err(GoogleError::Message("Needs reconnect".to_string()));
             }
             (
                 client.id.clone(),
@@ -363,8 +373,8 @@ impl GoogleAuth {
             Some(form.as_bytes()),
             20_000,
         )?;
-        let doc: Value = serde_json::from_str(&resp.body).map_err(|e| e.to_string())?;
-        let mut guard = auth.lock().map_err(|_| "lock".to_string())?;
+        let doc: Value = serde_json::from_str(&resp.body)?;
+        let mut guard = auth.lock().map_err(|_| GoogleError::LockPoisoned)?;
         guard.apply_refreshed_token_if_matching(&refresh_token, resp.status, &doc)
     }
 
@@ -373,14 +383,14 @@ impl GoogleAuth {
         expected_refresh_token: &str,
         status: u32,
         doc: &Value,
-    ) -> Result<String, String> {
+    ) -> Result<String, GoogleError> {
         if self
             .credential
             .as_ref()
             .is_none_or(|c| c.refresh_token != expected_refresh_token)
             || self.needs_reconnect
         {
-            return Err("Signed out".to_string());
+            return Err(GoogleError::Message("Signed out".to_string()));
         }
         if !(200..300).contains(&status) {
             let err = doc.get("error").and_then(Value::as_str).unwrap_or("");
@@ -388,12 +398,12 @@ impl GoogleAuth {
                 self.needs_reconnect = true;
                 self.access_token = None;
             }
-            return Err(err.to_string());
+            return Err(GoogleError::Message(err.to_string()));
         }
         self.set_access_token(doc);
         self.access_token
             .clone()
-            .ok_or_else(|| "Missing access_token".to_string())
+            .ok_or_else(|| GoogleError::Message("Missing access_token".to_string()))
     }
 
     pub fn send_api_shared(
@@ -401,7 +411,7 @@ impl GoogleAuth {
         method: &str,
         url: &str,
         json_body: Option<&str>,
-    ) -> Result<HttpResponse, String> {
+    ) -> Result<HttpResponse, GoogleError> {
         for attempt in 0..2 {
             let token = Self::get_access_token_shared(auth, attempt > 0)?;
             let auth_hdr = format!("Bearer {token}");
@@ -415,7 +425,7 @@ impl GoogleAuth {
             }
             return Ok(resp);
         }
-        Err("Unauthorized".to_string())
+        Err(GoogleError::Message("Unauthorized".to_string()))
     }
 }
 
@@ -439,25 +449,22 @@ fn wait_for_oauth_code(
     state: &str,
     cancel: &AtomicBool,
     lang: Language,
-) -> Result<String, String> {
+) -> Result<String, GoogleError> {
     let _ = listener.set_nonblocking(true);
     let deadline = std::time::Instant::now() + Duration::from_secs(300);
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err(lang.strings().google_auth_cancelled.to_string());
+            return Err(GoogleError::Message(
+                lang.strings().google_auth_cancelled.to_string(),
+            ));
         }
         if std::time::Instant::now() > deadline {
-            return Err("Timed out".to_string());
+            return Err(GoogleError::Message("Timed out".to_string()));
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                let mut reader = BufReader::new(
-                    stream
-                        .try_clone()
-                        .map_err(|e| e.to_string())?
-                        .take(16 * 1024),
-                );
+                let mut reader = BufReader::new(stream.try_clone()?.take(16 * 1024));
                 let mut req_line = String::new();
                 if reader.read_line(&mut req_line).is_err() {
                     continue;
@@ -502,12 +509,14 @@ fn wait_for_oauth_code(
                     lang.code(),
                 );
                 let _ = write_http_response(&mut stream, "200 OK", &html);
-                return Err(lang.strings().google_auth_cancelled.to_string());
+                return Err(GoogleError::Message(
+                    lang.strings().google_auth_cancelled.to_string(),
+                ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(GoogleError::Io(e)),
         }
     }
 }
@@ -614,7 +623,7 @@ mod tests {
         let err = auth
             .apply_refreshed_token_if_matching("rt-old", 200, &doc)
             .unwrap_err();
-        assert_eq!(err, "Signed out");
+        assert_eq!(err.to_string(), "Signed out");
         assert_eq!(auth.access_token.as_deref(), Some("at-new"));
 
         let ok = auth

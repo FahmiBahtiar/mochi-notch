@@ -2,6 +2,7 @@ pub mod agent_setup;
 pub mod audio;
 pub mod calendar;
 pub mod clipboard;
+pub mod error;
 pub mod google;
 pub mod http;
 pub mod location;

@@ -200,7 +200,7 @@ impl AgentSetup {
         }
     }
 
-    pub fn set(&self, agent: &str, on: bool) -> Result<(), String> {
+    pub fn set(&self, agent: &str, on: bool) -> Result<(), crate::error::ServiceError> {
         match agent {
             "copilot" => {
                 let file = self.copilot_file();
@@ -242,7 +242,11 @@ impl AgentSetup {
                     })
                 });
             })?,
-            _ => return Err(format!("Unknown agent {agent}")),
+            _ => {
+                return Err(crate::error::ServiceError::Message(format!(
+                    "Unknown agent {agent}"
+                )));
+            }
         }
         self.sync_skills();
         Ok(())
@@ -281,25 +285,25 @@ impl AgentSetup {
     }
 }
 
-fn read_json_obj(path: &Path) -> Result<Map<String, Value>, String> {
+fn read_json_obj(path: &Path) -> Result<Map<String, Value>, crate::error::ServiceError> {
     if !path.exists() {
         return Ok(Map::new());
     }
-    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let text = fs::read_to_string(path)?;
     let trimmed = text.trim_start_matches('\u{FEFF}').trim();
     if trimmed.is_empty() {
         return Ok(Map::new());
     }
-    let val: Value = serde_json::from_str(trimmed).map_err(|e| e.to_string())?;
-    val.as_object()
-        .cloned()
-        .ok_or_else(|| format!("{} is not a JSON object", path.display()))
+    let val: Value = serde_json::from_str(trimmed)?;
+    val.as_object().cloned().ok_or_else(|| {
+        crate::error::ServiceError::Message(format!("{} is not a JSON object", path.display()))
+    })
 }
 
 fn update_json_obj(
     path: &Path,
     change: impl FnOnce(&mut Map<String, Value>),
-) -> Result<(), String> {
+) -> Result<(), crate::error::ServiceError> {
     let mut root = read_json_obj(path)?;
     let before = serde_json::to_string(&root).unwrap_or_default();
     change(&mut root);
@@ -308,15 +312,16 @@ fn update_json_obj(
         return Ok(());
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        fs::create_dir_all(parent)?;
     }
     if path.exists() {
         let mut backup = path.as_os_str().to_os_string();
         backup.push(".mochi-backup");
         let _ = fs::copy(path, PathBuf::from(backup));
     }
-    let pretty = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
-    atomic_write(path, pretty.as_bytes()).map_err(|e| e.to_string())
+    let pretty = serde_json::to_string_pretty(&Value::Object(root))?;
+    atomic_write(path, pretty.as_bytes())?;
+    Ok(())
 }
 
 pub fn diagnostics_summary(settings: &SettingsData, google_status: &str) -> String {

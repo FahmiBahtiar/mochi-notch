@@ -9,6 +9,7 @@ use mochi_updates::port::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::error::UpdateError;
 use crate::http::{http_download_bytes, http_download_to_file, http_request};
 use crate::paths::AppPaths;
 
@@ -42,12 +43,12 @@ pub fn fetch_latest_release_tag() -> Option<String> {
     fetch_latest_release().map(|r| r.version)
 }
 
-fn sha256_file_hex(path: &Path) -> Result<String, String> {
-    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+fn sha256_file_hex(path: &Path) -> Result<String, UpdateError> {
+    let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -62,32 +63,33 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
     Ok(hex)
 }
 
-fn validate_expected_installer_size(expected: u64) -> Result<(), String> {
+fn validate_expected_installer_size(expected: u64) -> Result<(), UpdateError> {
     if expected > MAX_INSTALLER_BYTES as u64 {
-        return Err("Installer exceeds size limit".to_string());
+        return Err(UpdateError::SizeOutOfRange);
     }
     Ok(())
 }
 
-fn validate_downloaded_installer_size(expected: u64, actual: u64) -> Result<(), String> {
+fn validate_downloaded_installer_size(expected: u64, actual: u64) -> Result<(), UpdateError> {
     if expected > 0 && actual != expected {
-        return Err("Installer size mismatch".to_string());
+        return Err(UpdateError::SizeMismatch { expected, actual });
     }
     Ok(())
 }
 
-pub fn download_and_verify_update(current_version: &str) -> Result<DownloadedUpdate, String> {
+pub fn download_and_verify_update(current_version: &str) -> Result<DownloadedUpdate, UpdateError> {
     download_and_verify_update_into(current_version, &AppPaths::updates_dir())
 }
 
 fn download_and_verify_update_into(
     current_version: &str,
     updates_dir: &Path,
-) -> Result<DownloadedUpdate, String> {
-    let info = fetch_latest_release()
-        .ok_or_else(|| "Could not fetch latest release metadata".to_string())?;
+) -> Result<DownloadedUpdate, UpdateError> {
+    let info = fetch_latest_release().ok_or_else(|| {
+        UpdateError::Message("Could not fetch latest release metadata".to_string())
+    })?;
     if !is_newer_version(Some(&info.version), current_version) {
-        return Err("Already up to date".to_string());
+        return Err(UpdateError::Message("Already up to date".to_string()));
     }
     validate_expected_installer_size(info.installer_size)?;
 
@@ -99,10 +101,12 @@ fn download_and_verify_update_into(
         is_trusted_release_url,
     )?;
     let sums_text = String::from_utf8_lossy(&sums_bytes);
-    let expected_sha = parse_sha256_for_file(&sums_text, &info.installer_name)
-        .ok_or_else(|| format!("Missing SHA-256 entry for {}", info.installer_name))?;
+    let expected_sha =
+        parse_sha256_for_file(&sums_text, &info.installer_name).ok_or_else(|| {
+            UpdateError::Message(format!("Missing SHA-256 entry for {}", info.installer_name))
+        })?;
 
-    fs::create_dir_all(updates_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(updates_dir)?;
     let final_path = updates_dir.join(&info.installer_name);
     let part_path = updates_dir.join(format!("{}.part", info.installer_name));
     let _ = fs::remove_file(&part_path);
@@ -129,7 +133,7 @@ fn download_and_verify_update_into(
     };
     if actual_sha != expected_sha {
         let _ = fs::remove_file(&part_path);
-        return Err("Installer checksum verification failed".to_string());
+        return Err(UpdateError::HashMismatch);
     }
 
     if final_path.exists() {
@@ -137,7 +141,7 @@ fn download_and_verify_update_into(
     }
     if let Err(e) = fs::rename(&part_path, &final_path) {
         let _ = fs::remove_file(&part_path);
-        return Err(e.to_string());
+        return Err(UpdateError::Io(e));
     }
 
     Ok(DownloadedUpdate {
@@ -146,21 +150,20 @@ fn download_and_verify_update_into(
     })
 }
 
-pub fn launch_silent_installer(installer_path: &Path) -> Result<(), String> {
+pub fn launch_silent_installer(installer_path: &Path) -> Result<(), UpdateError> {
     let updates_dir = AppPaths::updates_dir();
-    let canon_dir = fs::canonicalize(&updates_dir).map_err(|e| e.to_string())?;
-    let canon_exe = fs::canonicalize(installer_path).map_err(|e| e.to_string())?;
+    let canon_dir = fs::canonicalize(&updates_dir)?;
+    let canon_exe = fs::canonicalize(installer_path)?;
     if !canon_exe.starts_with(&canon_dir)
         || !canon_exe
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
     {
-        return Err("Invalid installer path".to_string());
+        return Err(UpdateError::Message("Invalid installer path".to_string()));
     }
     Command::new(&canon_exe)
         .args(["/SILENT", "/UPDATE=1"])
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .spawn()?;
     Ok(())
 }
 
@@ -201,7 +204,7 @@ mod tests {
         let _ = fs::write(&outside, b"");
         let err = launch_silent_installer(&outside).unwrap_err();
         let _ = fs::remove_file(&outside);
-        assert!(err.contains("Invalid") || err.contains("cannot find"));
+        assert!(err.to_string().contains("Invalid") || err.to_string().contains("cannot find"));
     }
 
     #[test]

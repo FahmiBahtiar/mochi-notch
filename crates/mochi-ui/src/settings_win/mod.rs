@@ -52,7 +52,8 @@ use render::draw_settings;
 const WM_GOOGLE_DONE: u32 = WM_APP + 10;
 const WM_SETTINGS_ASYNC: u32 = WM_APP + 11;
 
-type GoogleOAuthResult = Result<(serde_json::Value, Vec<&'static str>, bool), String>;
+type GoogleOAuthResult =
+    Result<(serde_json::Value, Vec<&'static str>, bool), mochi_winrt::error::GoogleError>;
 
 #[derive(Debug, Clone, Default)]
 struct CachedGoogleStatus {
@@ -590,7 +591,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             let ok = app
                                 .google_auth
                                 .lock()
-                                .map_err(|_| "lock".to_string())
+                                .map_err(|_| mochi_winrt::error::GoogleError::LockPoisoned)
                                 .and_then(|mut g| g.finish_oauth(doc, &wanted, lang));
                             match ok {
                                 Ok(all_granted) => {
@@ -615,12 +616,12 @@ unsafe extern "system" fn settings_wnd_proc(
                                     notify_cb = Some(Rc::clone(&st.on_changed));
                                 }
                                 Err(e) => {
-                                    st.google_status = Some((e, true));
+                                    st.google_status = Some((e.to_string(), true));
                                 }
                             }
                         }
                         Err(e) => {
-                            st.google_status = Some((e, true));
+                            st.google_status = Some((e.to_string(), true));
                         }
                     }
                 }
@@ -660,10 +661,10 @@ unsafe extern "system" fn settings_wnd_proc(
                                                 close_settings = true;
                                                 notify_host = true;
                                             }
-                                            Err(e) => app.update_error = Some(e),
+                                            Err(e) => app.update_error = Some(e.to_string()),
                                         }
                                     }
-                                    Err(e) => app.update_error = Some(e),
+                                    Err(e) => app.update_error = Some(e.to_string()),
                                 }
                             }
                         }
@@ -703,7 +704,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                             Some(chrono::Local::now().naive_local());
                                         app.calendar_error = None;
                                     }
-                                    Err(e) => app.calendar_error = Some(e),
+                                    Err(e) => app.calendar_error = Some(e.to_string()),
                                 }
                                 app.dirty = true;
                                 notify_host = true;
@@ -716,7 +717,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     Ok((lists, lid, remote)) => {
                                         app.apply_remote_tasks_snapshot(lists, lid, &remote);
                                     }
-                                    Err(e) => app.tasks_error = Some(e),
+                                    Err(e) => app.tasks_error = Some(e.to_string()),
                                 }
                                 app.dirty = true;
                                 notify_host = true;

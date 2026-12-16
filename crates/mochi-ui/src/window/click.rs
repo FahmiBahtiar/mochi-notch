@@ -186,7 +186,7 @@ pub(super) fn handle_click(
                             let session_res = app
                                 .google_auth
                                 .lock()
-                                .map_err(|_| "lock".to_string())
+                                .map_err(|_| mochi_winrt::error::GoogleError::LockPoisoned)
                                 .and_then(|mut g| {
                                     g.begin_oauth(
                                         &[
@@ -210,7 +210,7 @@ pub(super) fn handle_click(
                                         post_wake(hwnd_raw);
                                     });
                                 }
-                                Err(e) => app.calendar_error = Some(e),
+                                Err(e) => app.calendar_error = Some(e.to_string()),
                             }
                         }
                     }

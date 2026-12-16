@@ -5,6 +5,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use mochi_winrt::calendar::{CalendarEvent, CalendarInfo};
+use mochi_winrt::error::{GoogleError, UpdateError};
 use mochi_winrt::google::GoogleAuth;
 use mochi_winrt::paths::AppPaths;
 use mochi_winrt::tasks::{RemoteTask, TaskListInfo};
@@ -20,12 +21,12 @@ use super::{SettingsState, WM_GOOGLE_DONE, WM_SETTINGS_ASYNC};
 
 pub(super) enum SettingsAsyncResult {
     UpdatesChecked(Option<String>),
-    UpdateInstallDone(Result<DownloadedUpdate, String>),
+    UpdateInstallDone(Result<DownloadedUpdate, UpdateError>),
     WeatherSearched(Vec<WeatherPlace>),
     WeatherLocated(Option<(f64, f64)>),
     WeatherFetched(Option<WeatherReport>),
-    CalendarSynced(Result<(Vec<CalendarInfo>, Vec<CalendarEvent>), String>),
-    TasksSynced(Result<(Vec<TaskListInfo>, String, Vec<RemoteTask>), String>),
+    CalendarSynced(Result<(Vec<CalendarInfo>, Vec<CalendarEvent>), GoogleError>),
+    TasksSynced(Result<(Vec<TaskListInfo>, String, Vec<RemoteTask>), GoogleError>),
 }
 
 pub(super) fn start_google_oauth(
@@ -41,7 +42,7 @@ pub(super) fn start_google_oauth(
         let res = app
             .google_auth
             .lock()
-            .map_err(|_| "lock".to_string())
+            .map_err(|_| GoogleError::LockPoisoned)
             .and_then(|mut g| g.begin_oauth(&wanted, lang));
         (lang, res)
     }) else {

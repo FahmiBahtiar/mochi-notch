@@ -14,6 +14,7 @@ use windows::Win32::Networking::WinHttp::{
 };
 use windows_core::PCWSTR;
 
+use crate::error::HttpError;
 use crate::native::to_wide;
 
 pub struct HttpResponse {
@@ -41,18 +42,18 @@ struct SentRequest {
     status: u32,
 }
 
-fn validate_http_url(url_str: &str) -> Result<Url, String> {
-    let parsed = Url::parse(url_str).map_err(|e| e.to_string())?;
+fn validate_http_url(url_str: &str) -> Result<Url, HttpError> {
+    let parsed = Url::parse(url_str)?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("Unsupported URL scheme".to_string());
+        return Err(HttpError::UnsupportedScheme);
     }
     if parsed.host_str().is_none() {
-        return Err("missing host".to_string());
+        return Err(HttpError::MissingHost);
     }
     Ok(parsed)
 }
 
-fn validate_method(method: &str) -> Result<(), String> {
+fn validate_method(method: &str) -> Result<(), HttpError> {
     if method.is_empty()
         || method.bytes().any(|b| {
             b <= 0x20
@@ -78,19 +79,19 @@ fn validate_method(method: &str) -> Result<(), String> {
                 )
         })
     {
-        return Err("Invalid HTTP method".to_string());
+        return Err(HttpError::InvalidMethod);
     }
     Ok(())
 }
 
-fn validate_header(name: &str, value: &str) -> Result<(), String> {
+fn validate_header(name: &str, value: &str) -> Result<(), HttpError> {
     if name.is_empty()
         || name
             .chars()
             .any(|c| c.is_control() || c == ':' || c.is_whitespace())
         || value.chars().any(|c| c != '\t' && c.is_control())
     {
-        return Err("Invalid header".to_string());
+        return Err(HttpError::InvalidHeader);
     }
     Ok(())
 }
@@ -128,9 +129,9 @@ fn send_winhttp_request(
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
     timeout_ms: i32,
-) -> Result<SentRequest, String> {
+) -> Result<SentRequest, HttpError> {
     validate_method(method)?;
-    let host = parsed.host_str().ok_or("missing host")?;
+    let host = parsed.host_str().ok_or(HttpError::MissingHost)?;
     let is_https = parsed.scheme() == "https";
     let port = parsed
         .port_or_known_default()
@@ -142,8 +143,9 @@ fn send_winhttp_request(
     }
 
     let body_len = match body {
-        Some(b) if !b.is_empty() => u32::try_from(b.len())
-            .map_err(|_| "HTTP request body exceeds maximum size".to_string())?,
+        Some(b) if !b.is_empty() => {
+            u32::try_from(b.len()).map_err(|_| HttpError::RequestBodyTooLarge)?
+        }
         _ => 0,
     };
 
@@ -159,21 +161,21 @@ fn send_winhttp_request(
         )
     };
     if session.is_null() {
-        return Err("WinHttpOpen failed".to_string());
+        return Err(HttpError::OpenFailed);
     }
     let session_guard = WinHttpHandle(session);
     // SAFETY: `session` is valid.
     if unsafe { WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms) }
         .is_err()
     {
-        return Err("WinHttpSetTimeouts failed".to_string());
+        return Err(HttpError::SetTimeoutsFailed);
     }
 
     let host_w = to_wide(host);
     // SAFETY: `session` and `host_w` are valid.
     let conn = unsafe { WinHttpConnect(session, PCWSTR(host_w.as_ptr()), port, 0) };
     if conn.is_null() {
-        return Err("WinHttpConnect failed".to_string());
+        return Err(HttpError::ConnectFailed);
     }
     let conn_guard = WinHttpHandle(conn);
 
@@ -197,7 +199,7 @@ fn send_winhttp_request(
         )
     };
     if req.is_null() {
-        return Err("WinHttpOpenRequest failed".to_string());
+        return Err(HttpError::OpenRequestFailed);
     }
     let req_guard = WinHttpHandle(req);
 
@@ -206,7 +208,7 @@ fn send_winhttp_request(
     if unsafe { WinHttpSetOption(Some(req), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy)) }
         .is_err()
     {
-        return Err("WinHttpSetOption failed".to_string());
+        return Err(HttpError::SetOptionFailed);
     }
 
     for (k, v) in headers {
@@ -218,7 +220,7 @@ fn send_winhttp_request(
         }
         .is_err()
         {
-            return Err("WinHttpAddRequestHeaders failed".to_string());
+            return Err(HttpError::AddHeadersFailed);
         }
     }
 
@@ -228,11 +230,11 @@ fn send_winhttp_request(
     };
     // SAFETY: `req` and optional `ptr` (`body_len` bytes) are valid for the synchronous send.
     if unsafe { WinHttpSendRequest(req, None, ptr, body_len, body_len, 0) }.is_err() {
-        return Err("WinHttpSendRequest failed".to_string());
+        return Err(HttpError::SendFailed);
     }
     // SAFETY: `req` is valid.
     if unsafe { WinHttpReceiveResponse(req, std::ptr::null_mut()) }.is_err() {
-        return Err("WinHttpReceiveResponse failed".to_string());
+        return Err(HttpError::ReceiveFailed);
     }
 
     let mut status = 0u32;
@@ -250,7 +252,7 @@ fn send_winhttp_request(
     }
     .is_err()
     {
-        return Err("WinHttpQueryHeaders failed".to_string());
+        return Err(HttpError::QueryHeadersFailed);
     }
 
     Ok(SentRequest {
@@ -267,7 +269,7 @@ pub fn http_request(
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
     timeout_ms: i32,
-) -> Result<HttpResponse, String> {
+) -> Result<HttpResponse, HttpError> {
     let parsed = validate_http_url(url_str)?;
     let sent = send_winhttp_request(method, &parsed, headers, body, timeout_ms)?;
 
@@ -278,14 +280,14 @@ pub fn http_request(
         let mut avail = 0u32;
         // SAFETY: `sent.req.0` is valid.
         if unsafe { WinHttpQueryDataAvailable(sent.req.0, &raw mut avail) }.is_err() {
-            return Err("WinHttpQueryDataAvailable failed".to_string());
+            return Err(HttpError::QueryDataAvailableFailed);
         }
         if avail == 0 {
             break;
         }
         let remaining = MAX_HTTP_BODY_BYTES.saturating_sub(out.len());
         if remaining == 0 {
-            return Err("HTTP response exceeded size limit".to_string());
+            return Err(HttpError::ResponseTooLarge);
         }
         let to_read = (avail as usize).min(chunk.len()).min(remaining) as u32;
         let mut read = 0u32;
@@ -300,14 +302,14 @@ pub fn http_request(
         }
         .is_err()
         {
-            return Err("WinHttpReadData failed".to_string());
+            return Err(HttpError::ReadDataFailed);
         }
         if read == 0 {
             break;
         }
         out.extend_from_slice(&chunk[..read as usize]);
         if out.len() >= MAX_HTTP_BODY_BYTES && (avail as usize) > (read as usize) {
-            return Err("HTTP response exceeded size limit".to_string());
+            return Err(HttpError::ResponseTooLarge);
         }
     }
 
@@ -367,27 +369,28 @@ fn download_stream(
     max_bytes: usize,
     allow_url: fn(&str) -> bool,
     sink: &mut dyn Write,
-) -> Result<u64, String> {
+) -> Result<u64, HttpError> {
     let mut current_url = url_str.to_string();
     let mut active_headers: Vec<(&str, &str)> = headers.to_vec();
     for _hop in 0..=5 {
         if !allow_url(&current_url) {
-            return Err("Untrusted download URL".to_string());
+            return Err(HttpError::UntrustedDownloadUrl);
         }
         let parsed = validate_http_url(&current_url)?;
         let sent = send_winhttp_request("GET", &parsed, &active_headers, None, timeout_ms)?;
 
         if matches!(sent.status, 301 | 302 | 303 | 307 | 308) {
-            let loc =
-                query_location_header(sent.req.0).ok_or("Redirect missing Location header")?;
-            let next = parsed.join(&loc).map_err(|e| e.to_string())?;
+            let loc = query_location_header(sent.req.0).ok_or_else(|| {
+                HttpError::Message("Redirect missing Location header".to_string())
+            })?;
+            let next = parsed.join(&loc)?;
             active_headers = filter_redirect_headers(&active_headers, &parsed, &next);
             current_url = next.to_string();
             continue;
         }
 
         if !(200..300).contains(&sent.status) {
-            return Err(format!("HTTP {}", sent.status));
+            return Err(HttpError::HttpStatus(sent.status));
         }
 
         let mut total = 0usize;
@@ -396,7 +399,7 @@ fn download_stream(
             let mut avail = 0u32;
             // SAFETY: `sent.req.0` is valid.
             if unsafe { WinHttpQueryDataAvailable(sent.req.0, &raw mut avail) }.is_err() {
-                return Err("WinHttpQueryDataAvailable failed".to_string());
+                return Err(HttpError::QueryDataAvailableFailed);
             }
             if avail == 0 {
                 break;
@@ -414,7 +417,7 @@ fn download_stream(
             }
             .is_err()
             {
-                return Err("WinHttpReadData failed".to_string());
+                return Err(HttpError::ReadDataFailed);
             }
             if read == 0 {
                 break;
@@ -422,23 +425,23 @@ fn download_stream(
             let n = read as usize;
             total = total
                 .checked_add(n)
-                .ok_or_else(|| "Download size overflow".to_string())?;
+                .ok_or(HttpError::DownloadSizeOverflow)?;
             if total > max_bytes {
-                return Err("Download exceeded size limit".to_string());
+                return Err(HttpError::DownloadTooLarge);
             }
-            sink.write_all(&chunk[..n]).map_err(|e| e.to_string())?;
+            sink.write_all(&chunk[..n])?;
         }
-        sink.flush().map_err(|e| e.to_string())?;
+        sink.flush()?;
         return Ok(total as u64);
     }
-    Err("Too many redirects".to_string())
+    Err(HttpError::TooManyRedirects)
 }
 
-fn ensure_parent_dir(dest: &Path) -> Result<(), String> {
+fn ensure_parent_dir(dest: &Path) -> Result<(), HttpError> {
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(parent)?;
     }
     Ok(())
 }
@@ -449,7 +452,7 @@ pub fn http_download_bytes(
     timeout_ms: i32,
     max_bytes: usize,
     allow_url: fn(&str) -> bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, HttpError> {
     let mut buf = Vec::new();
     download_stream(url_str, headers, timeout_ms, max_bytes, allow_url, &mut buf)?;
     Ok(buf)
@@ -462,9 +465,9 @@ pub fn http_download_to_file(
     timeout_ms: i32,
     max_bytes: usize,
     allow_url: fn(&str) -> bool,
-) -> Result<u64, String> {
+) -> Result<u64, HttpError> {
     ensure_parent_dir(dest)?;
-    let file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let file = std::fs::File::create(dest)?;
     let mut writer = std::io::BufWriter::new(file);
     let res = download_stream(
         url_str,

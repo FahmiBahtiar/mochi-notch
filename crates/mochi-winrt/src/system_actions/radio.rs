@@ -43,18 +43,23 @@ pub(super) fn probe_radios(state: &mut QuickActionsSnapshot) {
     state.bluetooth = bt;
 }
 
-pub(super) fn set_radio_state(kind: RadioKind, enable: bool) -> Result<ToggleState, String> {
+pub(super) fn set_radio_state(
+    kind: RadioKind,
+    enable: bool,
+) -> Result<ToggleState, crate::error::ServiceError> {
     let access = Radio::RequestAccessAsync()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| crate::error::ServiceError::Message(e.to_string()))?
         .join()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::error::ServiceError::Message(e.to_string()))?;
     if access != RadioAccessStatus::Allowed {
-        return Err("Radio access denied by Windows privacy settings".to_string());
+        return Err(crate::error::ServiceError::Message(
+            "Radio access denied by Windows privacy settings".to_string(),
+        ));
     }
     let radios = Radio::GetRadiosAsync()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| crate::error::ServiceError::Message(e.to_string()))?
         .join()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::error::ServiceError::Message(e.to_string()))?;
     let count = radios.Size().unwrap_or(0);
     let target = if enable {
         RadioState::On
@@ -70,11 +75,13 @@ pub(super) fn set_radio_state(kind: RadioKind, enable: bool) -> Result<ToggleSta
             found = true;
             let status = radio
                 .SetStateAsync(target)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| crate::error::ServiceError::Message(e.to_string()))?
                 .join()
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| crate::error::ServiceError::Message(e.to_string()))?;
             if status != RadioAccessStatus::Allowed {
-                return Err("Radio state change denied".to_string());
+                return Err(crate::error::ServiceError::Message(
+                    "Radio state change denied".to_string(),
+                ));
             }
         }
     }
