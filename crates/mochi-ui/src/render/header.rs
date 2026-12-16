@@ -87,18 +87,27 @@ pub(super) fn draw_expanded_view(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, re
         ctx.surf
             .draw_rounded_rect(left_rect, 12.0, GLASS_RIM, 1.0, None);
         ctx.surf.fill_glass_specular_rounded(left_rect, 12.0, 0.45);
-        let mut cozmo = app.header_cozmo.clone();
-        if cozmo.mode == CompanionMode::Still {
+        if app.header_cozmo.mode == CompanionMode::Still {
+            let mut cozmo = app.header_cozmo.clone();
             cozmo.perch();
+            draw_companion_sprite(
+                ctx.factories,
+                ctx.surf,
+                &cozmo,
+                hx + 4.0,
+                pill_y_left + 1.0,
+                22.0,
+            );
+        } else {
+            draw_companion_sprite(
+                ctx.factories,
+                ctx.surf,
+                &app.header_cozmo,
+                hx + 4.0,
+                pill_y_left + 1.0,
+                22.0,
+            );
         }
-        draw_companion_sprite(
-            ctx.factories,
-            ctx.surf,
-            &cozmo,
-            hx + 4.0,
-            pill_y_left + 1.0,
-            22.0,
-        );
         let mut px = hx + 30.0;
         let max_end = hx + pw_left - 8.0;
         if let Some(ref txt) = cam_txt {
@@ -161,12 +170,20 @@ pub(super) fn draw_expanded_view(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, re
         }
         pw_left
     } else {
-        let now = Local::now();
-        let time_str = format!("{:02}:{:02}", now.hour(), now.minute());
+        let fallback;
+        let time_str: &str = if app.clock_text.is_empty() {
+            fallback = {
+                let now = Local::now();
+                format!("{:02}:{:02}", now.hour(), now.minute())
+            };
+            &fallback
+        } else {
+            &app.clock_text
+        };
         let tw = ctx
             .factories
             .measure_text(
-                &time_str,
+                time_str,
                 60.0,
                 TextStyle::measure(FontKind::Num, 12.0).semibold().tabular(),
             )
@@ -178,14 +195,23 @@ pub(super) fn draw_expanded_view(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, re
         ctx.surf
             .draw_rounded_rect(left_rect, 12.0, GLASS_RIM, 1.0, None);
         ctx.surf.fill_glass_specular_rounded(left_rect, 12.0, 0.45);
-        let mut cozmo = app.header_cozmo.clone();
-        if cozmo.mode == CompanionMode::Still {
+        if app.header_cozmo.mode == CompanionMode::Still {
+            let mut cozmo = app.header_cozmo.clone();
             cozmo.perch();
+            draw_companion_sprite(ctx.factories, ctx.surf, &cozmo, hx + 5.0, pill_y_left, 24.0);
+        } else {
+            draw_companion_sprite(
+                ctx.factories,
+                ctx.surf,
+                &app.header_cozmo,
+                hx + 5.0,
+                pill_y_left,
+                24.0,
+            );
         }
-        draw_companion_sprite(ctx.factories, ctx.surf, &cozmo, hx + 5.0, pill_y_left, 24.0);
         ctx.surf.draw_text(
             ctx.factories,
-            &time_str,
+            time_str,
             RectF::new(hx + 36.0, pill_y_left, tw + 4.0, pill_h_left),
             TextStyle::new(FontKind::Num, 12.0, TEXT_PRIMARY)
                 .semibold()

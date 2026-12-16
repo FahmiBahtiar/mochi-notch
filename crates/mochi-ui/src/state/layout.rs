@@ -436,6 +436,7 @@ impl NotchApp {
         }
         self.last_clock_minute = minute_key;
         let time = format!("{:02}:{:02}", now.hour(), now.minute());
+        self.clock_text.clone_from(&time);
         let upcoming_ev = if self.store.data.settings.calendar_in_compact {
             self.calendar_events
                 .iter()

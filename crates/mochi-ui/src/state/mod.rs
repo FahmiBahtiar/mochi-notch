@@ -297,6 +297,7 @@ pub struct NotchApp {
     pub last_gaze_idle_at: Instant,
     pub last_clock_sec: u32,
     pub last_clock_minute: u32,
+    pub clock_text: String,
     pub last_focus_sec: u64,
     pub last_prayer_check_min: u32,
 

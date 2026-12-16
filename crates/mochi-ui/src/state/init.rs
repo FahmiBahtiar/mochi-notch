@@ -318,6 +318,7 @@ impl NotchApp {
             last_gaze_idle_at: Instant::now(),
             last_clock_sec: now_local.second(),
             last_clock_minute: u32::MAX,
+            clock_text: String::new(),
             last_focus_sec: u64::MAX,
             last_prayer_check_min: u32::MAX,
 
