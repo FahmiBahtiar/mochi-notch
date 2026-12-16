@@ -141,28 +141,28 @@ mochi-cli activity end deploy
 
 <br />
 
-Measured on Windows 11 (8 logical cores) using the size-optimized release LTO build (`Mochi.exe` `2.37 MB`, `mochi-cli.exe` `400 KB`):
+Measured on Windows 11 (8 logical cores) using the size-optimized release LTO build (`Mochi.exe` `2.95 MB`, `mochi-cli.exe` `386 KB`):
 
 | Metric | Measured Result | Notes |
 | :--- | :--- | :--- |
 | **Memory (Active / Idle)** | **`8.68 MB`** / **`0.29 MB`** | Task Manager Private Working Set during 100 Hz transitions vs idle-trimmed (`49` DLLs, `232` handles) |
 | **CPU (Active / Idle)** | **`0.3%`** / **`~0%`** | Active cursor-tracking gaze; drops to `0%` via `GetMessageW` when settled |
 | **Disk & Network** | **`0 MB/s`** · **`0 Mbps`** | Zero background polling; network runs only on scheduled syncs |
-| **Direct2D Render Work** | **`4.13 ms`** avg · **`6.18 ms`** p95 | Measured across `3,527` frames (`12` full transition cycles via `--bench transitions`) |
-| **Frame Interval** | **`10.21 ms`** avg | Locked to DWM composition vblank (`DwmFlush()`) |
+| **Direct2D Render Work** | **`2.94 ms`** avg | Measured across `3,495` frames (`12` full transition cycles via `--bench transitions`) |
+| **Frame Interval** | **`10.10 ms`** avg | Locked to DWM composition vblank (`DwmFlush()`) |
 
 <details>
 <summary><strong>Per-transition Direct2D frame timing breakdown</strong></summary>
 
 | Transition | Frames | Avg Work | p95 Work | Avg Interval |
 | :--- | :---: | :---: | :---: | :---: |
-| `hud-exit` (HUD exit) | 553 | `3.12 ms` | `4.41 ms` | `9.96 ms` |
-| `hud` (HUD enter) | 591 | `3.60 ms` | `5.12 ms` | `9.93 ms` |
-| `close` (Collapse) | 608 | `3.60 ms` | `5.13 ms` | `9.93 ms` |
-| `tab-tasks` (Tasks tab) | 358 | `4.39 ms` | `6.95 ms` | `10.24 ms` |
-| `tab-agenda` (Agenda tab) | 377 | `4.86 ms` | `7.64 ms` | `10.32 ms` |
-| `tab-media` (Media + Lyrics) | 354 | `4.89 ms` | `6.93 ms` | `10.36 ms` |
-| `open` (Expand) | 686 | `4.91 ms` | `7.67 ms` | `10.77 ms` |
+| `hud-exit` (HUD exit) | 565 | `1.43 ms` | `2.07 ms` | `9.87 ms` |
+| `hud` (HUD enter) | 564 | `1.71 ms` | `2.60 ms` | `9.85 ms` |
+| `close` (Collapse) | 590 | `2.81 ms` | `4.57 ms` | `10.11 ms` |
+| `tab-tasks` (Tasks tab) | 364 | `3.43 ms` | `5.71 ms` | `10.02 ms` |
+| `tab-agenda` (Agenda tab) | 371 | `3.43 ms` | `4.35 ms` | `9.83 ms` |
+| `tab-media` (Media + Lyrics) | 355 | `4.36 ms` | `7.32 ms` | `10.32 ms` |
+| `open` (Expand) | 686 | `4.05 ms` | `7.07 ms` | `10.58 ms` |
 
 </details>
 
