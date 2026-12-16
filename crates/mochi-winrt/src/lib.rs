@@ -1,3 +1,15 @@
+//! Windows platform layer for Mochi: WinRT/COM/CoreAudio/DPAPI/WinHTTP
+//! bindings plus the named-pipe IPC service.
+//!
+//! Every module here is public API consumed by `mochi-ui` and
+//! `mochi-desktop` (agent setup, audio, calendar/tasks sync, clipboard,
+//! error types, Google OAuth, HTTP transport, location, lyrics, media,
+//! monitors, native helpers, notifications, paths/logging, pipe, strings,
+//! sysinfo probes, system actions, updates, watchers, weather). The domain
+//! crates are re-exported so consumers need a single dependency; nothing in
+//! this crate is an accidental internal — narrow a module to `pub(crate)`
+//! only together with its external call sites.
+
 pub mod agent_setup;
 pub mod audio;
 pub mod calendar;
