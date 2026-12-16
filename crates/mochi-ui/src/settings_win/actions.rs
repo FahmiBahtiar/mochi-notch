@@ -226,7 +226,9 @@ pub(super) fn handle_setting_action(
                         .ok()
                         .and_then(|mut g| g.sign_out_local());
                     if let Some(tok) = revoke_tok {
-                        std::thread::spawn(move || GoogleAuth::revoke_refresh_token(&tok));
+                        let _ = std::thread::Builder::new()
+                            .name("mochi-revoke".to_string())
+                            .spawn(move || GoogleAuth::revoke_refresh_token(&tok));
                     }
                     app.calendars.clear();
                     app.calendar_events.clear();

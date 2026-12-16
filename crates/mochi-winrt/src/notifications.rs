@@ -233,25 +233,29 @@ pub fn start_notification_watcher(
 }
 
 pub fn remove_windows_notification(win_id: u32) {
-    std::thread::spawn(move || {
-        // SAFETY: Initializing MTA COM on short-lived worker thread.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        if let Ok(listener) = UserNotificationListener::Current() {
-            let _ = listener.RemoveNotification(win_id);
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("mochi-notif-remove".to_string())
+        .spawn(move || {
+            // SAFETY: Initializing MTA COM on short-lived worker thread.
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            if let Ok(listener) = UserNotificationListener::Current() {
+                let _ = listener.RemoveNotification(win_id);
+            }
+        });
 }
 
 pub fn clear_windows_notifications() {
-    std::thread::spawn(|| {
-        // SAFETY: Initializing MTA COM on short-lived worker thread.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        if let Ok(listener) = UserNotificationListener::Current() {
-            let _ = listener.ClearNotifications();
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("mochi-notif-clear".to_string())
+        .spawn(|| {
+            // SAFETY: Initializing MTA COM on short-lived worker thread.
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            if let Ok(listener) = UserNotificationListener::Current() {
+                let _ = listener.ClearNotifications();
+            }
+        });
 }

@@ -285,68 +285,72 @@ fn is_foreground_hwnd(handle: i64) -> bool {
 }
 
 pub fn trigger_vscode_chat_action(window: Option<(i64, i32)>, action: VsCodeChatAction) {
-    std::thread::spawn(move || {
-        let target = window
-            .filter(|&(_, pid)| pid > 0 && process_is_vscode(pid as u32))
-            .or_else(find_vscode_window);
-        let Some((handle, pid)) = target else {
-            return;
-        };
-        if !focus_host_window(handle, pid) {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(70));
-        if !is_foreground_hwnd(handle) {
-            return;
-        }
-        match action {
-            VsCodeChatAction::OpenChat => {
-                send_key_chord(&[VK_CONTROL, VK_MENU], VK_I);
+    let _ = std::thread::Builder::new()
+        .name("mochi-vscode-action".to_string())
+        .spawn(move || {
+            let target = window
+                .filter(|&(_, pid)| pid > 0 && process_is_vscode(pid as u32))
+                .or_else(find_vscode_window);
+            let Some((handle, pid)) = target else {
+                return;
+            };
+            if !focus_host_window(handle, pid) {
+                return;
             }
-            VsCodeChatAction::NewChat => {
-                send_key_chord(&[VK_CONTROL, VK_MENU], VK_I);
-                std::thread::sleep(std::time::Duration::from_millis(90));
-                if is_foreground_hwnd(handle) {
-                    send_key_chord(&[VK_CONTROL], VK_L);
+            std::thread::sleep(std::time::Duration::from_millis(70));
+            if !is_foreground_hwnd(handle) {
+                return;
+            }
+            match action {
+                VsCodeChatAction::OpenChat => {
+                    send_key_chord(&[VK_CONTROL, VK_MENU], VK_I);
                 }
-            }
-            VsCodeChatAction::StopAgent => {
-                send_key_chord(&[VK_MENU], VK_BACK);
-            }
-            VsCodeChatAction::SendPrompt(prompt) => {
-                let trimmed = prompt.trim();
-                if trimmed.is_empty() {
-                    return;
-                }
-                let prev_clip = crate::clipboard::read_clipboard_payload();
-                crate::clipboard::write_transient_clipboard_text(trimmed);
-                send_key_chord(&[VK_CONTROL, VK_MENU], VK_I);
-                std::thread::sleep(std::time::Duration::from_millis(130));
-                if is_foreground_hwnd(handle) {
-                    send_key_chord(&[VK_CONTROL], VK_V);
-                    std::thread::sleep(std::time::Duration::from_millis(60));
+                VsCodeChatAction::NewChat => {
+                    send_key_chord(&[VK_CONTROL, VK_MENU], VK_I);
+                    std::thread::sleep(std::time::Duration::from_millis(90));
                     if is_foreground_hwnd(handle) {
-                        send_key_chord(&[], VK_RETURN);
+                        send_key_chord(&[VK_CONTROL], VK_L);
                     }
                 }
-                if let Some((_, prev)) = prev_clip {
-                    std::thread::sleep(std::time::Duration::from_millis(80));
-                    let _ = crate::clipboard::write_clipboard_payload(&prev);
+                VsCodeChatAction::StopAgent => {
+                    send_key_chord(&[VK_MENU], VK_BACK);
+                }
+                VsCodeChatAction::SendPrompt(prompt) => {
+                    let trimmed = prompt.trim();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    let prev_clip = crate::clipboard::read_clipboard_payload();
+                    crate::clipboard::write_transient_clipboard_text(trimmed);
+                    send_key_chord(&[VK_CONTROL, VK_MENU], VK_I);
+                    std::thread::sleep(std::time::Duration::from_millis(130));
+                    if is_foreground_hwnd(handle) {
+                        send_key_chord(&[VK_CONTROL], VK_V);
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        if is_foreground_hwnd(handle) {
+                            send_key_chord(&[], VK_RETURN);
+                        }
+                    }
+                    if let Some((_, prev)) = prev_clip {
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        let _ = crate::clipboard::write_clipboard_payload(&prev);
+                    }
                 }
             }
-        }
-    });
+        });
 }
 
 pub fn send_terminal_interrupt(handle: i64, pid: i32) {
-    std::thread::spawn(move || {
-        if focus_host_window(handle, pid) {
-            std::thread::sleep(std::time::Duration::from_millis(70));
-            if is_foreground_hwnd(handle) {
-                send_key_chord(&[VK_CONTROL], VK_C);
+    let _ = std::thread::Builder::new()
+        .name("mochi-terminal-int".to_string())
+        .spawn(move || {
+            if focus_host_window(handle, pid) {
+                std::thread::sleep(std::time::Duration::from_millis(70));
+                if is_foreground_hwnd(handle) {
+                    send_key_chord(&[VK_CONTROL], VK_C);
+                }
             }
-        }
-    });
+        });
 }
 
 pub struct Autostart;

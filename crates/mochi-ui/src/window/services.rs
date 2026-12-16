@@ -34,7 +34,9 @@ use crate::state::NotchApp;
 use super::{BgEvent, WM_WAKE, WindowHost};
 
 pub(super) fn start_services(host: &mut WindowHost) {
-    std::thread::spawn(cleanup_old_installers);
+    let _ = std::thread::Builder::new()
+        .name("mochi-cleanup".to_string())
+        .spawn(cleanup_old_installers);
     let hwnd_raw = host.hwnd.0 as usize;
     let wake = move || {
         // SAFETY: Posting wake message to UI thread.
@@ -303,12 +305,14 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
                         let src = m.source_app.clone();
                         let dur = m.duration_secs;
                         let tk_clone = tk.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(700));
-                            let lyr = svc.find(&title, &artist, &src, dur);
-                            let _ = tx.try_send(BgEvent::LyricsLoaded(tk_clone, lyr));
-                            post_wake(hwnd_raw);
-                        });
+                        let _ = std::thread::Builder::new()
+                            .name("mochi-lyrics-fetch".to_string())
+                            .spawn(move || {
+                                std::thread::sleep(Duration::from_millis(700));
+                                let lyr = svc.find(&title, &artist, &src, dur);
+                                let _ = tx.try_send(BgEvent::LyricsLoaded(tk_clone, lyr));
+                                post_wake(hwnd_raw);
+                            });
                     }
                 }
             }

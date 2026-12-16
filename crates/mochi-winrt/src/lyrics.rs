@@ -128,22 +128,24 @@ impl LyricsService {
         let _ = fs::write(file, content);
         if !self.pruned.swap(true, Ordering::Relaxed) {
             let dir = self.cache_dir.clone();
-            std::thread::spawn(move || {
-                if let Ok(entries) = fs::read_dir(&dir) {
-                    let mut files: Vec<(SystemTime, PathBuf)> = entries
-                        .flatten()
-                        .filter(|e| e.path().extension().is_some_and(|x| x == "lrc"))
-                        .filter_map(|e| {
-                            let m = e.metadata().ok()?.modified().ok()?;
-                            Some((m, e.path()))
-                        })
-                        .collect();
-                    files.sort_by_key(|a| std::cmp::Reverse(a.0));
-                    for (_, old) in files.into_iter().skip(2000) {
-                        let _ = fs::remove_file(old);
+            let _ = std::thread::Builder::new()
+                .name("mochi-lyrics-prune".to_string())
+                .spawn(move || {
+                    if let Ok(entries) = fs::read_dir(&dir) {
+                        let mut files: Vec<(SystemTime, PathBuf)> = entries
+                            .flatten()
+                            .filter(|e| e.path().extension().is_some_and(|x| x == "lrc"))
+                            .filter_map(|e| {
+                                let m = e.metadata().ok()?.modified().ok()?;
+                                Some((m, e.path()))
+                            })
+                            .collect();
+                        files.sort_by_key(|a| std::cmp::Reverse(a.0));
+                        for (_, old) in files.into_iter().skip(2000) {
+                            let _ = fs::remove_file(old);
+                        }
                     }
-                }
-            });
+                });
         }
     }
 }

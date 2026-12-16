@@ -204,11 +204,13 @@ pub(super) fn handle_click(
                                     app.calendar_error = None;
                                     let tx = host.bg_tx.clone();
                                     let hwnd_raw = host.hwnd.0 as usize;
-                                    std::thread::spawn(move || {
-                                        let res = session.wait_and_exchange(cancel, lang);
-                                        let _ = tx.send(BgEvent::GoogleAuthDone(res));
-                                        post_wake(hwnd_raw);
-                                    });
+                                    let _ = std::thread::Builder::new()
+                                        .name("mochi-oauth-wait".to_string())
+                                        .spawn(move || {
+                                            let res = session.wait_and_exchange(cancel, lang);
+                                            let _ = tx.send(BgEvent::GoogleAuthDone(res));
+                                            post_wake(hwnd_raw);
+                                        });
                                 }
                                 Err(e) => app.calendar_error = Some(e.to_string()),
                             }

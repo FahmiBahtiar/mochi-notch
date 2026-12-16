@@ -57,21 +57,23 @@ pub(super) fn start_google_oauth(
             st.google_rx = Some(rx);
             st.google_status = Some((lang.strings().google_continue_in_browser.to_string(), false));
             let hwnd_raw = st.hwnd.0 as usize;
-            std::thread::spawn(move || {
-                let res = session
-                    .wait_and_exchange(cancel_bg, lang)
-                    .map(|doc| (doc, wanted, enable_tasks));
-                let _ = tx.send(res);
-                // SAFETY: Notifying Settings window that OAuth finished.
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut _)),
-                        WM_GOOGLE_DONE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            });
+            let _ = std::thread::Builder::new()
+                .name("mochi-oauth-wait".to_string())
+                .spawn(move || {
+                    let res = session
+                        .wait_and_exchange(cancel_bg, lang)
+                        .map(|doc| (doc, wanted, enable_tasks));
+                    let _ = tx.send(res);
+                    // SAFETY: Notifying Settings window that OAuth finished.
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut _)),
+                            WM_GOOGLE_DONE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
         }
         Err(err) => {
             let dir = AppPaths::data_dir();
