@@ -1,19 +1,10 @@
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
-use super::D2dSurface;
+use super::{D2dSurface, RectF};
 
 impl D2dSurface {
-    #[expect(clippy::too_many_arguments, reason = "9-slice soft shadow helper")]
-    pub fn draw_soft_shadow(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        blur_radius: f64,
-        depth: f64,
-        opacity: f64,
-    ) {
+    pub fn draw_soft_shadow(&mut self, rect: RectF, blur_radius: f64, depth: f64, opacity: f64) {
+        let RectF { x, y, w, h } = rect;
         let pad = blur_radius.ceil();
         let op_key = (opacity * 255.0).round().clamp(0.0, 255.0) as u8;
         let key = (pad as u32, op_key);

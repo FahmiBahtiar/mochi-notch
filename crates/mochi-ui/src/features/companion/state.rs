@@ -10,7 +10,6 @@ pub enum CompanionMode {
     Nodding,
     Flying,
     Reacting,
-    Thinking,
 }
 
 #[derive(Debug, Clone)]
@@ -159,10 +158,6 @@ impl CompanionAnimator {
         self.play_once("alert", 0.033);
     }
 
-    pub fn hop(&mut self) {
-        self.play_once("jump", 0.030);
-    }
-
     pub fn shake(&mut self) {
         self.play_once("no", 0.030);
     }
@@ -184,9 +179,7 @@ impl CompanionAnimator {
             CompanionMode::Still => false,
             CompanionMode::Perched => self.gaze.is_animating(false, reduced_motion),
             CompanionMode::Asleep => !reduced_motion,
-            CompanionMode::Nodding | CompanionMode::Flying | CompanionMode::Thinking => {
-                !reduced_motion
-            }
+            CompanionMode::Nodding | CompanionMode::Flying => !reduced_motion,
             CompanionMode::Reacting => true,
         }
     }
@@ -283,7 +276,7 @@ impl CompanionAnimator {
                 gaze_changed = self.gaze.step(step_dt, true, false, None, None);
                 self.sync_eyes(8.5);
             }
-            CompanionMode::Nodding | CompanionMode::Flying | CompanionMode::Thinking => {
+            CompanionMode::Nodding | CompanionMode::Flying => {
                 self.frame_index = (self.frame_index + 1) % LOOP_FRAMES;
                 anim_changed = prev_frame != self.frame_index;
             }

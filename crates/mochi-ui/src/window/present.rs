@@ -14,7 +14,7 @@ use windows_core::PCWSTR;
 use mochi_winrt::monitors::Monitors;
 use mochi_winrt::native::{get_cursor_pos, to_wide, trim_working_set};
 
-use crate::render::render_notch;
+use crate::render::{HitMapOrigin, hits_are_usable, render_notch};
 use crate::state::{EXPANDED_WIDE, HoverTarget};
 
 use super::{TIMER_HOVER_WATCH, TIMER_MAIN, WM_SYNC_CLICK_THROUGH, WindowHost};
@@ -86,10 +86,25 @@ pub(super) fn render_and_present(host: &mut WindowHost) {
             app.window_screen_origin = (px, py);
             app.window_scale = scale;
             host.hits = render_notch(&mut app, &host.factories, &mut host.surface);
+            // Record the geometry this map was built at so hit-testing outside
+            // the render path can tell a live map from a stale one.
+            host.hits_origin = HitMapOrigin {
+                x: px,
+                y: py,
+                w: pw,
+                h: ph,
+                scale,
+            };
             app.dirty = false;
         }
-        host.surface.end_draw();
-        host.surface.present_layered(host.hwnd, px, py);
+        if host.surface.end_draw() {
+            host.surface.present_layered(host.hwnd, px, py);
+        } else if let Ok(mut app) = host.app.try_borrow_mut() {
+            // `EndDraw` failed, so the surface holds a partial frame that was
+            // never presented. `dirty` was already cleared above, so re-arm it
+            // or the stale frame stays on screen until unrelated state changes.
+            app.dirty = true;
+        }
         if let Some(ref mut pb) = host.perf_bench {
             pb.renders += 1;
             if let Some(t0) = render_start {
@@ -100,7 +115,8 @@ pub(super) fn render_and_present(host: &mut WindowHost) {
         }
     }
     host.rendering = false;
-    let _ = apply_click_through_from_cursor(host);
+    let eval = apply_click_through_from_cursor(host);
+    let _ = apply_hover_from_eval(host, eval);
 }
 
 pub(super) fn host_cursor_pos(host: &WindowHost) -> Option<(i32, i32)> {
@@ -113,8 +129,8 @@ pub(super) fn host_cursor_pos(host: &WindowHost) -> Option<(i32, i32)> {
 
 struct ClickThroughEval {
     entered: bool,
-    left: bool,
     target: HoverTarget,
+    map_usable: bool,
     dip: Option<(f32, f32)>,
     in_drag_approach: bool,
     drag_proximity: f64,
@@ -237,15 +253,41 @@ pub(super) fn schedule_click_through_sync(host: &mut WindowHost) {
     }
 }
 
+/// Hit test against the current hit map, or None when it is stale.
+pub(super) fn hit_target_at(host: &WindowHost, x: f32, y: f32) -> HoverTarget {
+    if hits_current(host) {
+        host.hits.hit_test(x, y)
+    } else {
+        HoverTarget::None
+    }
+}
+/// True when host.hits still describes the frame currently on screen.
+///
+/// hit_test callers run outside the render path (OS WM_NCHITTEST, timer-driven
+/// click-through sync, mouse handlers), so a map left over from a previous window
+/// size or an in-flight spring would report targets that are not where the cursor is.
+pub(super) fn hits_current(host: &WindowHost) -> bool {
+    let app = match host.app.try_borrow() {
+        Ok(a) => a,
+        Err(_) => return false,
+    };
+    hits_are_usable(
+        &host.hits_origin,
+        app.window_w,
+        app.window_h,
+        app.window_screen_origin,
+        host.last_scale,
+        app.animating,
+    )
+}
 fn apply_click_through_from_cursor(host: &mut WindowHost) -> ClickThroughEval {
     if !host.was_visible {
-        let prev = host.click_through;
         set_click_through(host, true);
         update_hover_watch_timer(host, false, false);
         return ClickThroughEval {
             entered: false,
-            left: !prev,
             target: HoverTarget::None,
+            map_usable: false,
             dip: None,
             in_drag_approach: false,
             drag_proximity: 0.0,
@@ -254,13 +296,12 @@ fn apply_click_through_from_cursor(host: &mut WindowHost) -> ClickThroughEval {
     }
 
     let Some((x, y)) = cursor_dip(host) else {
-        let prev = host.click_through;
         set_click_through(host, true);
         update_hover_watch_timer(host, false, false);
         return ClickThroughEval {
             entered: false,
-            left: !prev,
             target: HoverTarget::None,
+            map_usable: false,
             dip: None,
             in_drag_approach: false,
             drag_proximity: 0.0,
@@ -271,7 +312,7 @@ fn apply_click_through_from_cursor(host: &mut WindowHost) -> ClickThroughEval {
     let Ok((seeking, drop_hinting, win_w, notch_w, notch_h, was_approaching)) =
         host.app.try_borrow().map(|app| {
             (
-                app.seeking,
+                app.is_dragging_slider(),
                 app.drop_hinting,
                 app.window_w as f32,
                 app.width.value.max(120.0) as f32,
@@ -282,8 +323,8 @@ fn apply_click_through_from_cursor(host: &mut WindowHost) -> ClickThroughEval {
     else {
         return ClickThroughEval {
             entered: false,
-            left: false,
             target: HoverTarget::None,
+            map_usable: false,
             dip: Some((x, y)),
             in_drag_approach: false,
             drag_proximity: 0.0,
@@ -308,7 +349,13 @@ fn apply_click_through_from_cursor(host: &mut WindowHost) -> ClickThroughEval {
     };
     let clear_drag_approach = was_approaching && !in_drag_approach && !in_drag_catch;
 
-    let target = host.hits.hit_test(x, y);
+    let map_usable = hits_current(host);
+    let target = if map_usable {
+        host.hits.hit_test(x, y)
+    } else {
+        HoverTarget::None
+    };
+
     let in_drop_target =
         drop_hinting && ((x - cx).abs() <= 380.0 && (0.0..=EXPANDED_WIDE.1 as f32).contains(&y));
     let should_capture = seeking || in_drop_target || in_drag_catch || target != HoverTarget::None;
@@ -321,8 +368,8 @@ fn apply_click_through_from_cursor(host: &mut WindowHost) -> ClickThroughEval {
 
     ClickThroughEval {
         entered: prev && !host.click_through,
-        left: !prev && host.click_through,
         target,
+        map_usable,
         dip: Some((x, y)),
         in_drag_approach,
         drag_proximity,
@@ -330,10 +377,15 @@ fn apply_click_through_from_cursor(host: &mut WindowHost) -> ClickThroughEval {
     }
 }
 
-pub(super) fn sync_click_through(host: &mut WindowHost) {
-    let eval = apply_click_through_from_cursor(host);
+fn apply_hover_from_eval(host: &mut WindowHost, eval: ClickThroughEval) -> bool {
     let mut need_render = false;
     if let Ok(mut app) = host.app.try_borrow_mut() {
+        // Always refresh the last known cursor position: geometric leave
+        // evidence in poll_periodic depends on it, and entry-only updates
+        // left it frozen inside the panel after the cursor had moved away.
+        if let Some((x, y)) = eval.dip {
+            app.cursor_dip = (f64::from(x), f64::from(y));
+        }
         if eval.in_drag_approach
             && let Some((x, y)) = eval.dip
         {
@@ -346,22 +398,33 @@ pub(super) fn sync_click_through(host: &mut WindowHost) {
             app.clear_drag_approach(Some(&host.factories));
         }
 
-        if eval.entered
-            && let Some((x, y)) = eval.dip
-        {
-            app.cursor_dip = (f64::from(x), f64::from(y));
-            let prev = app.hover;
-            app.hover = eval.target;
-            if eval.target != HoverTarget::None {
-                if app.expanded {
-                    app.hover_deadline = None;
-                    app.pending_expand = false;
-                } else if eval.target == HoverTarget::Bubble {
+        // One transition decision for every path. `entered` is the
+        // click-through true->false edge; if the window was already capturing,
+        // that edge never fires while the cursor sits on the notch, so a
+        // collapsed target with no recorded hover also counts as entry. A
+        // stale map (`map_usable == false`) holds the previous hover instead
+        // of inventing a leave.
+        let prev_hover = app.hover;
+        let transition = crate::state::HoverTransition::from(
+            app.expanded,
+            prev_hover,
+            eval.target,
+            eval.entered
+                || (!app.expanded
+                    && eval.target != HoverTarget::None
+                    && prev_hover == HoverTarget::None),
+            eval.map_usable,
+        );
+        match transition {
+            crate::state::HoverTransition::Hold => {}
+            crate::state::HoverTransition::EnterCollapsed => {
+                app.hover = eval.target;
+                if eval.target == HoverTarget::Bubble {
                     if app.pending_expand {
                         app.hover_deadline = None;
                         app.pending_expand = false;
                     }
-                } else if prev == HoverTarget::None || prev == HoverTarget::Bubble {
+                } else {
                     app.pinned_until = None;
                     app.pending_expand = true;
                     app.hover_from = get_cursor_pos().unwrap_or((0, 0));
@@ -372,29 +435,43 @@ pub(super) fn sync_click_through(host: &mut WindowHost) {
                             ),
                     );
                 }
+                if app.hover != prev_hover {
+                    app.dirty = true;
+                }
             }
-            if app.hover != prev {
+            crate::state::HoverTransition::HoverInside => {
+                app.hover = eval.target;
+                app.hover_deadline = None;
+                app.pending_expand = false;
+                if app.hover != prev_hover {
+                    app.dirty = true;
+                }
+            }
+            crate::state::HoverTransition::LeaveExpanded => {
+                app.hover = HoverTarget::None;
+                app.peeking = false;
+                if !app.is_dragging_slider()
+                    && app.task_input.is_empty()
+                    && !app.agent_prompt_focused
+                    && app.agent_prompt_input.is_empty()
+                {
+                    // Re-arm on every encounter with a non-interactive region,
+                    // matching `handle_wm_mousemove`/`handle_wm_mouseleave`; a
+                    // one-shot timer here collapsed the panel while the cursor
+                    // was still inside it.
+                    app.hover_deadline = Some(Instant::now() + Duration::from_millis(350));
+                }
                 app.dirty = true;
             }
-        } else if eval.left && app.hover != HoverTarget::None {
-            app.hover = HoverTarget::None;
-            app.peeking = false;
-            if app.expanded
-                && !app.seeking
-                && app.task_input.is_empty()
-                && !app.agent_prompt_focused
-                && app.agent_prompt_input.is_empty()
-            {
-                app.pending_expand = false;
-                app.hover_deadline = Some(Instant::now() + Duration::from_millis(350));
-            } else if !app.expanded {
-                app.hover_deadline = None;
-            }
-            app.dirty = true;
         }
         need_render = app.dirty;
     }
-    if need_render {
+    need_render
+}
+
+pub(super) fn sync_click_through(host: &mut WindowHost) {
+    let eval = apply_click_through_from_cursor(host);
+    if apply_hover_from_eval(host, eval) {
         render_and_present(host);
     }
 }

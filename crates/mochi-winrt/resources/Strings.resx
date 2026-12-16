@@ -152,6 +152,8 @@
   <data name="Tab_Notifications" xml:space="preserve"><value>Alerts</value></data>
   <data name="Tab_Clipboard" xml:space="preserve"><value>Clip</value></data>
   <data name="Tab_Weather" xml:space="preserve"><value>Weather</value></data>
+  <data name="Tab_Action" xml:space="preserve"><value>Action</value></data>
+  <data name="Tab_System" xml:space="preserve"><value>System</value></data>
   <data name="Media_NothingPlaying" xml:space="preserve"><value>Nothing playing</value></data>
   <data name="Weather_Clear" xml:space="preserve"><value>Clear sky</value></data>
   <data name="Weather_MostlyClear" xml:space="preserve"><value>Mostly clear</value></data>
@@ -278,4 +280,56 @@
   <data name="Pray_Next" xml:space="preserve"><value>Next</value></data>
   <data name="Pray_TimeNow" xml:space="preserve"><value>Prayer time: {0}</value></data>
   <data name="Pray_TimeSoon" xml:space="preserve"><value>{0} in {1} min</value></data>
+  <data name="Action_Volume" xml:space="preserve"><value>Volume</value></data>
+  <data name="Action_Brightness" xml:space="preserve"><value>Brightness</value></data>
+  <data name="Action_BrightnessUnavailable" xml:space="preserve"><value>External display</value></data>
+  <data name="Action_Output" xml:space="preserve"><value>Output</value></data>
+  <data name="Action_Wifi" xml:space="preserve"><value>Wi-Fi</value></data>
+  <data name="Action_Bluetooth" xml:space="preserve"><value>Bluetooth</value></data>
+  <data name="Action_Mic" xml:space="preserve"><value>Mic</value></data>
+  <data name="Action_MicOn" xml:space="preserve"><value>Live</value></data>
+  <data name="Action_MicMuted" xml:space="preserve"><value>Muted</value></data>
+  <data name="Action_Awake" xml:space="preserve"><value>Keep Awake</value></data>
+  <data name="Action_Theme" xml:space="preserve"><value>Theme</value></data>
+  <data name="Action_Dark" xml:space="preserve"><value>Dark</value></data>
+  <data name="Action_Light" xml:space="preserve"><value>Light</value></data>
+  <data name="Action_PowerPlan" xml:space="preserve"><value>Power</value></data>
+  <data name="Action_PlanSaver" xml:space="preserve"><value>Saver</value></data>
+  <data name="Action_PlanBalanced" xml:space="preserve"><value>Balanced</value></data>
+  <data name="Action_PlanPerf" xml:space="preserve"><value>Perf</value></data>
+  <data name="Action_PlanCustom" xml:space="preserve"><value>Custom</value></data>
+  <data name="Action_On" xml:space="preserve"><value>On</value></data>
+  <data name="Action_Off" xml:space="preserve"><value>Off</value></data>
+  <data name="Action_Busy" xml:space="preserve"><value>Wait…</value></data>
+  <data name="Action_Unavailable" xml:space="preserve"><value>N/A</value></data>
+  <data name="Action_Lock" xml:space="preserve"><value>Lock</value></data>
+  <data name="Action_ScreenOff" xml:space="preserve"><value>Screen Off</value></data>
+  <data name="Action_Sleep" xml:space="preserve"><value>Sleep</value></data>
+  <data name="Action_Confirm" xml:space="preserve"><value>Confirm?</value></data>
+  <data name="Action_WinSettings" xml:space="preserve"><value>Settings</value></data>
+  <data name="Sys_Overview" xml:space="preserve"><value>Overview</value></data>
+  <data name="Sys_Cpu" xml:space="preserve"><value>CPU</value></data>
+  <data name="Sys_Gpu" xml:space="preserve"><value>GPU</value></data>
+  <data name="Sys_MemDisk" xml:space="preserve"><value>Mem &amp; Disk</value></data>
+  <data name="Sys_Network" xml:space="preserve"><value>Network</value></data>
+  <data name="Sys_Ram" xml:space="preserve"><value>Memory</value></data>
+  <data name="Sys_Disk" xml:space="preserve"><value>Storage</value></data>
+  <data name="Sys_Battery" xml:space="preserve"><value>Battery</value></data>
+  <data name="Sys_Cores" xml:space="preserve"><value>{0}C / {1}T</value></data>
+  <data name="Sys_Uptime" xml:space="preserve"><value>Up {0}</value></data>
+  <data name="Sys_Processes" xml:space="preserve"><value>{0} procs · {1} threads</value></data>
+  <data name="Sys_Vram" xml:space="preserve"><value>VRAM</value></data>
+  <data name="Sys_Shared" xml:space="preserve"><value>Shared</value></data>
+  <data name="Sys_Driver" xml:space="preserve"><value>Driver</value></data>
+  <data name="Sys_Commit" xml:space="preserve"><value>Commit</value></data>
+  <data name="Sys_Cached" xml:space="preserve"><value>Cached</value></data>
+  <data name="Sys_Pools" xml:space="preserve"><value>Paged / Non-paged</value></data>
+  <data name="Sys_Read" xml:space="preserve"><value>Read</value></data>
+  <data name="Sys_Write" xml:space="preserve"><value>Write</value></data>
+  <data name="Sys_Free" xml:space="preserve"><value>free</value></data>
+  <data name="Sys_Down" xml:space="preserve"><value>Down</value></data>
+  <data name="Sys_Up" xml:space="preserve"><value>Up</value></data>
+  <data name="Sys_NoGpu" xml:space="preserve"><value>No hardware GPU detected</value></data>
+  <data name="Sys_NoNet" xml:space="preserve"><value>No active network adapter</value></data>
+  <data name="Sys_Sampling" xml:space="preserve"><value>Sampling hardware telemetry…</value></data>
 </root>

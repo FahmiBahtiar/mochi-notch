@@ -68,6 +68,17 @@ fn ticks_to_seconds(ticks: i128) -> f64 {
     (ticks as f64) / TICKS_PER_SECOND
 }
 
+/// Parses LRC timestamped lyrics into sorted [`LyricLine`] entries.
+///
+/// # Examples
+///
+/// ```
+/// use mochi_lyrics::port::{lyrics_index_at, parse_lyrics};
+///
+/// let lines = parse_lyrics("[00:10.00]First\n[00:20.00]Second\n").unwrap();
+/// assert_eq!(lyrics_index_at(&lines, 15.0), 0);
+/// assert_eq!(lyrics_index_at(&lines, 25.0), 1);
+/// ```
 pub fn parse_lyrics(lrc: &str) -> Option<Vec<LyricLine>> {
     let mut lines = Vec::new();
     for raw in lrc.split('\n') {
@@ -286,5 +297,53 @@ mod tests {
         assert_eq!(lines[0].text, "Hook");
         assert_eq!(lines[1].text, "Chorus");
         assert_eq!(lines[2].text, "Hook");
+        assert!(parse_lyrics("plain text without timestamps").is_none());
+    }
+
+    #[test]
+    fn binary_search_and_next_line_delta_handle_boundaries() {
+        let lines = parse_lyrics("[00:10.00]A\n[00:25.00]B\n").unwrap();
+        assert_eq!(lyrics_index_at(&lines, 5.0), -1);
+        assert_eq!(lyrics_index_at(&lines, 10.0), 0);
+        assert_eq!(lyrics_index_at(&lines, 30.0), 1);
+        assert_eq!(lyrics_index_at(&lines, f64::NAN), -1);
+
+        let until = lyrics_until_next_line(&lines, 10.0).unwrap();
+        assert!((until - 15.0).abs() < 1e-6);
+        assert!(lyrics_until_next_line(&lines, 25.0).is_none());
+        assert!(lyrics_until_next_line(&lines, f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn normalizes_track_queries_cache_keys_and_best_match() {
+        let q = track_query_from(
+            "Artist - Song Title (Official Video) feat. Guest - Remastered 2024",
+            "",
+            "msedge.exe",
+        );
+        assert!(q.from_browser);
+        assert_eq!(q.artist, "Artist");
+        assert_eq!(q.title, "Song Title");
+
+        let q_channel = track_query_from("Track", "Artist - Topic", "Spotify.exe");
+        assert!(!q_channel.from_browser);
+        assert_eq!(q_channel.artist, "Artist");
+
+        assert_eq!(
+            lyrics_cache_key("Artist", "Song"),
+            lyrics_cache_key("artist", "song")
+        );
+
+        let candidates = r#"[
+            {"duration": 210.0, "syncedLyrics": "[00:01.00]Far"},
+            {"duration": 181.0, "syncedLyrics": "[00:01.00]Close"},
+            {"duration": 180.0}
+        ]"#;
+        assert_eq!(
+            pick_best_lyrics(candidates, 180.0, 5.0).as_deref(),
+            Some("[00:01.00]Close")
+        );
+        assert!(pick_best_lyrics(candidates, 100.0, 5.0).is_none());
+        assert!(pick_best_lyrics("not-json", 180.0, 5.0).is_none());
     }
 }

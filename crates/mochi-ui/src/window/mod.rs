@@ -34,6 +34,7 @@ use mochi_winrt::audio::AudioEvent;
 use mochi_winrt::calendar::{CalendarEvent, CalendarInfo};
 use mochi_winrt::clipboard::read_clipboard_payload;
 use mochi_winrt::lyrics::Lyrics;
+use mochi_winrt::mochi_system::telemetry::SystemSnapshot;
 use mochi_winrt::monitors::{DisplayInfo, Monitors};
 use mochi_winrt::native::{
     Autostart, logical_cpu_count, process_cpu_time_us, to_wide, trim_working_set,
@@ -41,6 +42,7 @@ use mochi_winrt::native::{
 use mochi_winrt::notifications::NotificationEvent;
 use mochi_winrt::paths::HudMessage;
 use mochi_winrt::pipe::ActivityPipe;
+use mochi_winrt::system_actions::SystemActionEvent;
 use mochi_winrt::tasks::{RemoteTask, TaskListInfo};
 use mochi_winrt::updates::DownloadedUpdate;
 use mochi_winrt::watchers::{
@@ -49,7 +51,7 @@ use mochi_winrt::watchers::{
 use mochi_winrt::weather::{WeatherPlace, WeatherReport};
 
 use crate::d2d::{D2dFactories, D2dSurface};
-use crate::render::HitMap;
+use crate::render::{HitMap, HitMapOrigin};
 use crate::settings_win::open_settings_window;
 use crate::state::{FramePacing, NotchApp};
 use crate::theme::MOCHI_ICO;
@@ -115,6 +117,8 @@ pub(super) enum BgEvent {
     },
     UpdateInstallDone(Result<DownloadedUpdate, String>),
     SystemNotification(NotificationEvent),
+    SystemAction(SystemActionEvent),
+    SystemSnapshot(SystemSnapshot),
 }
 
 pub(super) struct PerfBench {
@@ -162,6 +166,7 @@ pub(super) struct WindowHost {
     pub factories: Rc<D2dFactories>,
     pub surface: D2dSurface,
     pub hits: HitMap,
+    pub hits_origin: HitMapOrigin,
     pub bg_rx: mpsc::Receiver<BgEvent>,
     pub bg_tx: mpsc::SyncSender<BgEvent>,
     pub tray_icon: HICON,
@@ -308,6 +313,7 @@ pub fn run_desktop(opts: LaunchOptions) -> i32 {
         factories: Rc::clone(&factories),
         surface,
         hits: HitMap::default(),
+        hits_origin: HitMapOrigin::default(),
         bg_rx,
         bg_tx,
         tray_icon,
@@ -599,7 +605,7 @@ pub fn run_desktop(opts: LaunchOptions) -> i32 {
             let work_start = Instant::now();
             let (should_render, animating_now, expanded_now) =
                 if let Ok(mut app) = host_ref.app.try_borrow_mut() {
-                    app.step_animations(dt, Some(&host_ref.factories));
+                    app.step_animations(dt);
                     (
                         app.dirty || app.frame_timings.recording,
                         app.animating,

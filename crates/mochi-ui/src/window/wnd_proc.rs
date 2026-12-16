@@ -30,8 +30,8 @@ use super::input::{
     handle_wm_timer,
 };
 use super::present::{
-    is_ole_drag_active, refresh_display_cache, render_and_present, schedule_click_through_sync,
-    sync_click_through, update_main_timer,
+    hit_target_at, is_ole_drag_active, refresh_display_cache, render_and_present,
+    schedule_click_through_sync, sync_click_through, update_main_timer,
 };
 use super::services::{drain_bg_events, spawn_update_check, spawn_update_install};
 use super::tray::{apply_capture_exclusion, remove_tray_icon, show_tray_menu, update_hotkeys};
@@ -120,7 +120,7 @@ pub(super) unsafe extern "system" fn notch_wnd_proc(
             let Ok((seeking, drop_hinting, win_w, notch_w, notch_h, was_approaching)) =
                 host.app.try_borrow().map(|app| {
                     (
-                        app.seeking,
+                        app.is_dragging_slider(),
                         app.drop_hinting,
                         app.window_w as f32,
                         app.width.value.max(120.0) as f32,
@@ -129,7 +129,7 @@ pub(super) unsafe extern "system" fn notch_wnd_proc(
                     )
                 })
             else {
-                return if host.hits.hit_test(x, y) == HoverTarget::None {
+                return if hit_target_at(&host, x, y) == HoverTarget::None {
                     schedule_click_through_sync(&mut host);
                     LRESULT(HTTRANSPARENT as isize)
                 } else {
@@ -143,7 +143,7 @@ pub(super) unsafe extern "system" fn notch_wnd_proc(
                 let cx = win_w * 0.5;
                 let in_target =
                     (x - cx).abs() <= 380.0 && (0.0..=EXPANDED_WIDE.1 as f32).contains(&y);
-                return if in_target || host.hits.hit_test(x, y) != HoverTarget::None {
+                return if in_target || hit_target_at(&host, x, y) != HoverTarget::None {
                     LRESULT(HTCLIENT as isize)
                 } else {
                     schedule_click_through_sync(&mut host);
@@ -181,7 +181,7 @@ pub(super) unsafe extern "system" fn notch_wnd_proc(
             if was_approaching && let Ok(mut app) = host.app.try_borrow_mut() {
                 app.clear_drag_approach(Some(&host.factories));
             }
-            if host.hits.hit_test(x, y) == HoverTarget::None {
+            if hit_target_at(&host, x, y) == HoverTarget::None {
                 schedule_click_through_sync(&mut host);
                 LRESULT(HTTRANSPARENT as isize)
             } else {
@@ -279,6 +279,7 @@ pub(super) unsafe extern "system" fn notch_wnd_proc(
             {
                 if let Ok(mut app) = host.app.try_borrow_mut() {
                     app.session_locked = code == WTS_SESSION_LOCK;
+                    app.sync_sysinfo_active();
                     app.dirty = true;
                 }
                 render_and_present(&mut host);
@@ -341,7 +342,7 @@ pub(super) unsafe extern "system" fn notch_wnd_proc(
                 let scale = host.last_scale.max(0.5) as f32;
                 let x = ((lparam.0 & 0xFFFF) as i16) as f32 / scale;
                 let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / scale;
-                host.hits.hit_test(x, y) != HoverTarget::None
+                hit_target_at(&host, x, y) != HoverTarget::None
             });
             if show_menu {
                 show_tray_menu(&host_rc);

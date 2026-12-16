@@ -95,7 +95,7 @@ fn main() {
         return;
     }
 
-    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ico_path = manifest
         .join("../../crates/mochi-ui/assets/mochi.ico")
         .canonicalize()
@@ -105,7 +105,7 @@ fn main() {
     let ico = fs::read(&ico_path).expect("read mochi.ico");
     let res = build_icon_res(&ico);
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let res_path = out_dir.join("mochi_icon.res");
     fs::write(&res_path, res).expect("write mochi_icon.res");
 

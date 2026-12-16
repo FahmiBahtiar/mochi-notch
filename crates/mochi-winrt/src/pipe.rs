@@ -444,7 +444,6 @@ mod tests {
     fn activity_pipe_stops_and_joins_promptly_when_idle() {
         let name = format!("Mochi.Test.Pipe.{}", std::process::id());
         let pipe = ActivityPipe::start_named(Some(name), Arc::new(|line| format!("echo:{line}")));
-        std::thread::sleep(Duration::from_millis(40));
         let start = Instant::now();
         drop(pipe);
         assert!(

@@ -100,7 +100,7 @@ fn to_snake(name: &str) -> String {
 }
 
 fn main() {
-    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let en_path = manifest.join("resources/Strings.resx");
     let id_path = manifest.join("resources/Strings.id.resx");
     println!("cargo:rerun-if-changed={}", en_path.display());
@@ -139,6 +139,6 @@ fn main() {
     }
     code.push_str("};\n");
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("strings_gen.rs"), code).expect("write strings_gen.rs");
 }

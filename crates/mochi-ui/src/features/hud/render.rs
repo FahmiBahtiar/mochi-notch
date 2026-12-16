@@ -4,14 +4,14 @@ use mochi_winrt::mochi_presence::port::AwayReport;
 use mochi_winrt::paths::{Glyphs, HudKind, HudMessage};
 use mochi_winrt::strings::{fmt1, fmt2};
 
-use crate::d2d::{D2dFactories, D2dSurface, FontKind, HAlign, VAlign};
+use crate::d2d::{D2dFactories, D2dSurface, FontKind, HAlign, RectF, TextStyle, VAlign};
 use crate::features::companion::render::draw_companion_sprite;
 use crate::features::companion::state::CompanionMode;
-use crate::features::weather::render::draw_weather_sprite;
-use crate::features::widgets::render::{draw_icon_view, rounded_rect_geom};
+use crate::features::widgets::render::{draw_icon_view, rounded_rect_geom, weather_lucide_name};
 use crate::state::{NEWS_WIDTH, NotchApp};
 use crate::theme::{
-    CAMERA_BRUSH, MICROPHONE_BRUSH, TEXT_PRIMARY, TEXT_SECONDARY, TRACK, WARNING_BRUSH,
+    CAMERA_BRUSH, EDGE_STROKE, MICROPHONE_BRUSH, SIGNAL_AMBER, SURFACE_HI, TEXT_PRIMARY,
+    TEXT_SECONDARY, WARNING_BRUSH,
 };
 
 pub(crate) fn draw_compact_view(
@@ -43,7 +43,7 @@ pub(crate) fn draw_compact_view(
         && !app.focus.is_active()
         && app.upcoming_text.is_none();
 
-    let left_w: f32 = if has_art {
+    let left_w: f32 = if has_media {
         20.0
     } else if show_clock_companion {
         24.0
@@ -76,14 +76,22 @@ pub(crate) fn draw_compact_view(
 
     let right_w = if show_timer {
         let tw = factories
-            .measure_text(&timer_str, FontKind::Ui, 12.0, true, true, 100.0, false)
+            .measure_text(
+                &timer_str,
+                100.0,
+                TextStyle::measure(FontKind::Num, 12.0).semibold().tabular(),
+            )
             .0;
         12.0 + 5.0 + tw
     } else if show_weather {
         let ww = factories
-            .measure_text(&weather_str, FontKind::Ui, 12.0, true, true, 100.0, false)
+            .measure_text(
+                &weather_str,
+                100.0,
+                TextStyle::measure(FontKind::Num, 12.0).semibold().tabular(),
+            )
             .0;
-        10.0 + 6.0 + ww
+        12.0 + 5.0 + ww
     } else if show_music_companion {
         24.0
     } else if show_eq {
@@ -98,17 +106,27 @@ pub(crate) fn draw_compact_view(
     let show_right =
         right_w > 0.0 && inner_w >= (if show_left { left_w + 12.0 } else { 16.0 }) + right_w;
 
-    if show_left
-        && has_art
-        && let Some(ref frame) = app.artwork_frame
-    {
-        if let Some(bmp) = surf.get_or_upload_image(app.artwork_id, frame) {
-            let ay = (h - 20.0) / 2.0;
-            if let Some(rgeom) = rounded_rect_geom(factories, inner_x, ay, 20.0, 20.0, 5.0) {
-                surf.push_layer(inner_x, ay, 20.0, 20.0, 1.0, Some(&rgeom), None);
-                surf.draw_bitmap(&bmp, inner_x, ay, 20.0, 20.0, 1.0);
-                surf.pop_layer();
-            }
+    if show_left && has_media {
+        let ay = (h - 18.0) / 2.0;
+        if has_art
+            && let Some(ref frame) = app.artwork_frame
+            && let Some(bmp) = surf.get_or_upload_image(app.artwork_id, frame)
+            && let Some(rgeom) = rounded_rect_geom(factories, inner_x, ay, 18.0, 18.0, 9.0)
+        {
+            surf.push_layer(RectF::square(inner_x, ay, 18.0), 1.0, Some(&rgeom), None);
+            surf.draw_bitmap(&bmp, inner_x, ay, 18.0, 18.0, 1.0);
+            surf.pop_layer();
+            surf.draw_ellipse(inner_x + 9.0, ay + 9.0, 8.5, 8.5, EDGE_STROKE, 1.0);
+        } else {
+            surf.fill_ellipse(inner_x + 9.0, ay + 9.0, 9.0, 9.0, SURFACE_HI);
+            surf.draw_svg_icon(
+                factories,
+                "lucide:disc-3",
+                (inner_x + 3.0, ay + 3.0),
+                12.0,
+                SIGNAL_AMBER,
+                1.5,
+            );
         }
     } else if show_left && show_clock_companion {
         draw_companion_sprite(
@@ -117,7 +135,7 @@ pub(crate) fn draw_compact_view(
             &app.clock_companion,
             inner_x,
             (h - 20.0) / 2.0,
-            20.0,
+            24.0,
         );
     }
 
@@ -142,97 +160,86 @@ pub(crate) fn draw_compact_view(
     } else {
         (0.0, 1.0)
     };
+    let is_clock_only = !has_media && app.upcoming_text.is_none();
+    let text_kind = if is_clock_only {
+        FontKind::Num
+    } else {
+        FontKind::Ui
+    };
     surf.push_clip(text_x, 0.0, text_w, h);
     surf.draw_text(
         factories,
         &app.compact_text,
-        text_x - app.compact_marquee_offset as f32,
-        swap_y,
-        text_w,
-        h,
-        FontKind::Ui,
-        13.0,
-        true,
-        TEXT_PRIMARY.with_alpha(swap_op),
-        HAlign::Center,
-        VAlign::Center,
-        true,
-        false,
-        true,
-        false,
+        RectF::new(
+            text_x - app.compact_marquee_offset as f32,
+            swap_y,
+            text_w,
+            h,
+        ),
+        TextStyle::new(text_kind, 13.0, TEXT_PRIMARY.with_alpha(swap_op))
+            .semibold()
+            .align(HAlign::Center, VAlign::Center)
+            .tabular()
+            .ellipsis(),
     );
     surf.pop_clip();
 
     let rx = inner_x + inner_w - right_w;
     if show_right && show_timer {
         let op = if app.focus.is_paused() { 0.55 } else { 1.0 };
-        let glyph = if app.focus.is_paused() {
-            "\u{F8AE}"
+        let icon_name = if app.focus.is_paused() {
+            "lucide:pause"
         } else {
-            "\u{E916}"
+            "lucide:timer"
         };
-        surf.draw_text(
+        surf.draw_svg_icon(
             factories,
-            glyph,
-            rx,
-            0.0,
-            14.0,
-            h,
-            FontKind::Icon,
+            icon_name,
+            (rx, (h - 12.0) * 0.5),
             12.0,
-            false,
-            TEXT_PRIMARY.with_alpha(op),
-            HAlign::Left,
-            VAlign::Center,
-            false,
-            false,
-            false,
-            false,
+            SIGNAL_AMBER.with_alpha(op),
+            1.6,
         );
         surf.draw_text(
             factories,
             &timer_str,
-            rx + 17.0,
-            0.0,
-            right_w - 17.0,
-            h,
-            FontKind::Ui,
-            12.0,
-            true,
-            TEXT_PRIMARY.with_alpha(op),
-            HAlign::Left,
-            VAlign::Center,
-            true,
-            false,
-            false,
-            false,
+            RectF::new(rx + 16.0, 0.0, right_w - 16.0, h),
+            TextStyle::new(FontKind::Num, 12.0, SIGNAL_AMBER.with_alpha(op))
+                .semibold()
+                .align(HAlign::Left, VAlign::Center)
+                .tabular(),
         );
     } else if show_right
         && show_weather
         && let Some(ref rep) = app.weather_report
     {
-        draw_weather_sprite(surf, &rep.icon, rx, (h - 9.0) / 2.0, 1.0);
+        let w_icon = weather_lucide_name(&rep.icon, rep.is_day);
+        surf.draw_svg_icon(
+            factories,
+            w_icon,
+            (rx, (h - 12.0) * 0.5),
+            12.0,
+            SIGNAL_AMBER,
+            1.6,
+        );
         surf.draw_text(
             factories,
             &weather_str,
-            rx + 16.0,
-            0.0,
-            right_w - 16.0,
-            h,
-            FontKind::Ui,
-            12.0,
-            true,
-            TEXT_PRIMARY,
-            HAlign::Left,
-            VAlign::Center,
-            true,
-            false,
-            false,
-            false,
+            RectF::new(rx + 16.0, 0.0, right_w - 16.0, h),
+            TextStyle::new(FontKind::Num, 12.0, TEXT_PRIMARY)
+                .semibold()
+                .align(HAlign::Left, VAlign::Center)
+                .tabular(),
         );
     } else if show_right && show_music_companion {
-        let anim = app.music_companion.clone();
-        draw_companion_sprite(factories, surf, &anim, rx, (h - 24.0) / 2.0, 24.0);
+        draw_companion_sprite(
+            factories,
+            surf,
+            &app.music_companion,
+            rx,
+            (h - 24.0) / 2.0,
+            24.0,
+        );
     } else if show_right && show_eq {
         let cy = h * 0.5;
         let bw = 2.4_f32;
@@ -241,8 +248,27 @@ pub(crate) fn draw_compact_view(
             let bh = (14.0 * (level as f32)).max(bw);
             let bx = rx + (i as f32) * 4.2;
             let by = cy - bh * 0.5;
-            surf.fill_rounded_rect(bx, by, bw, bh, rad, rad, app.accent);
+            surf.fill_rounded_rect(RectF::new(bx, by, bw, bh), rad, SIGNAL_AMBER);
         }
+    }
+
+    // Bottom Progress Hairline (2px amber bar along bottom edge when Focus or Media is active)
+    let hairline_prog = if app.focus.is_active() {
+        Some(app.focus.progress(&app.store.data.settings) as f32)
+    } else if let Some(ref m) = app.media_state
+        && m.duration_secs > 0.0
+    {
+        Some((m.current_position_secs() / m.duration_secs).clamp(0.0, 1.0) as f32)
+    } else {
+        None
+    };
+    if let Some(prog) = hairline_prog {
+        let track_x = notch_x + 14.0;
+        let track_w = (w - 28.0).max(12.0);
+        let track_y = h - 2.5;
+        surf.fill_rounded_rect(RectF::new(track_x, track_y, track_w, 2.0), 1.0, SURFACE_HI);
+        let fill_w = (track_w * prog.clamp(0.0, 1.0)).max(2.0);
+        surf.fill_rounded_rect(RectF::new(track_x, track_y, fill_w, 2.0), 1.0, SIGNAL_AMBER);
     }
 }
 
@@ -277,7 +303,7 @@ pub(crate) fn draw_hud_view(
     };
     let val_w = if let Some(ref v) = msg.value {
         10.0 + factories
-            .measure_text(v, FontKind::Ui, 12.0, false, true, 200.0, false)
+            .measure_text(v, 200.0, TextStyle::measure(FontKind::Num, 12.0).tabular())
             .0
             .max(22.0)
     } else {
@@ -287,12 +313,8 @@ pub(crate) fn draw_hud_view(
     let text_w = factories
         .measure_text(
             &msg.text,
-            FontKind::Ui,
-            13.0,
-            true,
-            false,
             max_text_w,
-            false,
+            TextStyle::measure(FontKind::Ui, 13.0).semibold(),
         )
         .0
         .min(max_text_w);
@@ -326,8 +348,7 @@ pub(crate) fn draw_hud_view(
             surf,
             &msg.glyph,
             msg.badge.as_deref(),
-            x,
-            (h - 15.0) / 2.0,
+            (x, (h - 15.0) / 2.0),
             15.0,
             fg,
         );
@@ -337,28 +358,22 @@ pub(crate) fn draw_hud_view(
     surf.draw_text(
         factories,
         &msg.text,
-        x,
-        0.0,
-        text_w + 2.0,
-        h,
-        FontKind::Ui,
-        13.0,
-        true,
-        TEXT_PRIMARY,
-        HAlign::Left,
-        VAlign::Center,
-        false,
-        false,
-        true,
-        false,
+        RectF::new(x, 0.0, text_w + 2.0, h),
+        TextStyle::new(FontKind::Ui, 13.0, TEXT_PRIMARY)
+            .semibold()
+            .align(HAlign::Left, VAlign::Center)
+            .ellipsis(),
     );
     x += text_w;
 
     if msg.level.is_some() {
         x += 14.0;
-        let by = (h - 4.0) / 2.0;
-        surf.fill_rounded_rect(x, by, 96.0, 4.0, 2.0, 2.0, TRACK);
-        surf.fill_rounded_rect(x, by, app.hud_bar_fill as f32, 4.0, 2.0, 2.0, TEXT_PRIMARY);
+        let by = (h - 6.0) / 2.0;
+        let fill_w = (app.hud_bar_fill as f32).clamp(0.0, 96.0);
+        surf.fill_rounded_rect(RectF::new(x, by, 96.0, 6.0), 3.0, SURFACE_HI);
+        surf.fill_rounded_rect(RectF::new(x, by, fill_w, 6.0), 3.0, SIGNAL_AMBER);
+        let knob_x = (x + fill_w).clamp(x + 5.0, x + 91.0);
+        surf.fill_ellipse(knob_x, h * 0.5, 5.5, 5.5, TEXT_PRIMARY);
         x += 96.0;
     }
 
@@ -367,20 +382,10 @@ pub(crate) fn draw_hud_view(
         surf.draw_text(
             factories,
             v,
-            x,
-            0.0,
-            val_w - 10.0,
-            h,
-            FontKind::Ui,
-            12.0,
-            false,
-            TEXT_SECONDARY,
-            HAlign::Right,
-            VAlign::Center,
-            true,
-            false,
-            false,
-            false,
+            RectF::new(x, 0.0, val_w - 10.0, h),
+            TextStyle::new(FontKind::Num, 12.0, TEXT_SECONDARY)
+                .align(HAlign::Right, VAlign::Center)
+                .tabular(),
         );
     }
 }
@@ -392,19 +397,18 @@ pub(crate) fn draw_news_view(
     report: &AwayReport,
     notch_x: f32,
     w: f32,
-    _h: f32,
 ) {
     let x = notch_x + 20.0;
     let y = 12.0;
     let ease = 1.0 - (1.0 - app.news_flight_t as f32).powi(3);
     let shift_x = (NEWS_WIDTH as f32) * (1.0 - ease);
-    let companion_s = 24.0 * 2.4;
+    let companion_s = 48.0;
     draw_companion_sprite(
         factories,
         surf,
         &app.news_companion,
         x + shift_x,
-        y + 2.0,
+        y + 4.0,
         companion_s,
     );
 
@@ -433,20 +437,10 @@ pub(crate) fn draw_news_view(
     surf.draw_text(
         factories,
         &title,
-        bx,
-        y,
-        bw,
-        18.0,
-        FontKind::Ui,
-        12.0,
-        false,
-        TEXT_SECONDARY.with_alpha(body_op),
-        HAlign::Left,
-        VAlign::Top,
-        false,
-        false,
-        true,
-        false,
+        RectF::new(bx, y, bw, 18.0),
+        TextStyle::new(FontKind::Ui, 12.0, TEXT_SECONDARY.with_alpha(body_op))
+            .align(HAlign::Left, VAlign::Top)
+            .ellipsis(),
     );
 
     let start = report.items.len().saturating_sub(4);
@@ -457,50 +451,41 @@ pub(crate) fn draw_news_view(
             surf,
             &item.glyph,
             None,
-            bx,
-            ry + 5.0,
+            (bx, ry + 5.0),
             12.0,
             TEXT_PRIMARY.with_alpha(body_op),
         );
         let time_s = format!("{:02}:{:02}", item.at.hour(), item.at.minute());
         let tw = factories
-            .measure_text(&time_s, FontKind::Ui, 11.0, false, true, 60.0, false)
+            .measure_text(
+                &time_s,
+                60.0,
+                TextStyle::measure(FontKind::Num, 11.0).tabular(),
+            )
             .0;
         surf.draw_text(
             factories,
             &item.text,
-            bx + 22.0,
-            ry,
-            (bw - 22.0 - tw - 10.0).max(20.0),
-            22.0,
-            FontKind::Ui,
-            13.0,
-            false,
-            TEXT_PRIMARY.with_alpha(body_op),
-            HAlign::Left,
-            VAlign::Center,
-            false,
-            false,
-            true,
-            false,
+            RectF::new(bx + 22.0, ry, (bw - 22.0 - tw - 10.0).max(20.0), 22.0),
+            TextStyle::new(FontKind::Ui, 13.0, TEXT_PRIMARY.with_alpha(body_op))
+                .align(HAlign::Left, VAlign::Center)
+                .ellipsis(),
         );
         surf.draw_text(
             factories,
             &time_s,
-            bx + bw - tw,
-            ry,
-            tw,
-            22.0,
-            FontKind::Ui,
-            11.0,
-            false,
-            TEXT_SECONDARY.with_alpha(body_op),
-            HAlign::Right,
-            VAlign::Center,
-            true,
-            false,
-            false,
-            false,
+            RectF::new(bx + bw - tw, ry, tw, 22.0),
+            TextStyle::new(
+                FontKind::Num,
+                11.0,
+                if i + 1 == report.items[start..].len() {
+                    SIGNAL_AMBER.with_alpha(body_op)
+                } else {
+                    TEXT_SECONDARY.with_alpha(body_op)
+                },
+            )
+            .align(HAlign::Right, VAlign::Center)
+            .tabular(),
         );
     }
 }

@@ -35,8 +35,12 @@ pub struct AgentSetup {
 }
 
 impl AgentSetup {
-    pub fn new(home: PathBuf, cli: PathBuf, skill: String) -> Self {
-        Self { home, cli, skill }
+    pub fn new(home: PathBuf, cli: PathBuf, skill: impl Into<String>) -> Self {
+        Self {
+            home,
+            cli,
+            skill: skill.into(),
+        }
     }
 
     pub fn installed_cli() -> PathBuf {

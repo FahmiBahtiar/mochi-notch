@@ -2,6 +2,7 @@ mod animations;
 mod bench;
 mod init;
 mod layout;
+mod periodic;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -23,24 +24,25 @@ use mochi_winrt::media::{MediaService, MediaState};
 use mochi_winrt::mochi_prayer::port::PrayerSchedule;
 pub use mochi_winrt::mochi_presence::port::{AwayItem, AwayReport};
 pub use mochi_winrt::mochi_spring::port::Spring;
+use mochi_winrt::mochi_system::actions::{PowerConfirmAction, QuickActionsSnapshot};
+use mochi_winrt::mochi_system::telemetry::{SystemSnapshot, SystemSubTab, TelemetryHistory};
 use mochi_winrt::notifications::NotificationAccess;
-use mochi_winrt::paths::{AppStore, Log};
+use mochi_winrt::paths::AppStore;
 use mochi_winrt::strings::{Language, LiveLanguage};
+use mochi_winrt::sysinfo::SystemMonitorService;
+use mochi_winrt::system_actions::SystemActionService;
 use mochi_winrt::tasks::TaskListInfo;
 use mochi_winrt::watchers::{KeyboardWatcher, PowerWatcher};
 use mochi_winrt::weather::{WeatherPlace, WeatherReport};
 
 use crate::d2d::D2dFactories;
 pub use crate::features::activities::state::{Activity, BubbleItem};
-pub use crate::features::agenda::state::AgendaRow;
-pub use crate::features::clipboard::state::{ClipboardItem, ClipboardKind};
-pub use crate::features::companion::state::{CompanionAnimator, CompanionMode, GazeState};
-pub use crate::features::focus::state::{
-    FocusController, FocusPhase, FocusState, focus_notice_to_hud,
-};
+pub use crate::features::clipboard::state::ClipboardItem;
+pub use crate::features::companion::state::{CompanionAnimator, GazeState};
+pub use crate::features::focus::state::{FocusController, FocusState, focus_notice_to_hud};
 pub use crate::features::hud::state::HudQueue;
-pub use crate::features::notifications::state::{NotificationCenter, NotificationItem};
-pub use crate::features::shelf::state::{ShelfEntry, UndoKind, UndoState};
+pub use crate::features::notifications::state::NotificationCenter;
+pub use crate::features::shelf::state::{ShelfEntry, UndoState};
 use crate::theme::{Color, DecodedFrame};
 
 pub use types::*;
@@ -90,10 +92,10 @@ pub struct NotchApp {
     pub bubble: Spring,
 
     // Tab dock & page slide
-    pub tab_slot_w: [Spring; 10],
+    pub tab_slot_w: [Spring; TAB_COUNT],
     pub tab_pill_x: Spring,
     pub tab_pill_w: Spring,
-    pub tab_hover_anim: [f64; 10],
+    pub tab_hover_anim: [f64; TAB_COUNT],
     pub gear_hover_anim: f64,
     pub tab_bounce_t: f64,
     pub page_slide_dir: f64,
@@ -104,10 +106,8 @@ pub struct NotchApp {
     pub compact_incoming: Option<String>,
     pub compact_swap_phase: f64, // 0 = idle, >0..1 = out, 1..2 = in
     pub compact_marquee_offset: f64,
-    pub compact_marquee_t: f64,
     pub compact_marquee_active: bool,
     pub title_marquee_offset: f64,
-    pub title_marquee_t: f64,
     pub title_marquee_active: bool,
     pub title_reveal_at: Option<Instant>,
 
@@ -208,7 +208,6 @@ pub struct NotchApp {
     pub google_auth: Arc<Mutex<GoogleAuth>>,
     pub calendars: Vec<CalendarInfo>,
     pub calendar_events: Vec<CalendarEvent>,
-    pub calendar_sent: HashSet<String>,
     pub calendar_fetching: bool,
     pub calendar_connecting: bool,
     pub calendar_cancel: Option<Arc<AtomicBool>>,
@@ -242,7 +241,6 @@ pub struct NotchApp {
     pub weather_report: Option<WeatherReport>,
     pub weather_places: Vec<WeatherPlace>,
     pub weather_searching: bool,
-    pub weather_last_rain_notice: Option<Instant>,
     pub weather_picker_open: bool,
     pub weather_search_input: String,
     pub weather_search_focused: bool,
@@ -256,6 +254,15 @@ pub struct NotchApp {
     pub pray_places: Vec<WeatherPlace>,
     pub pray_anim_phase: f64,
 
+    // Action & System tabs
+    pub quick_actions: QuickActionsSnapshot,
+    pub action_slider_drag: Option<ActionSlider>,
+    pub action_confirm: Option<(PowerConfirmAction, Instant)>,
+    pub action_error: Option<(String, Instant)>,
+    pub system_subtab: SystemSubTab,
+    pub system_snapshot: Option<SystemSnapshot>,
+    pub system_history: TelemetryHistory,
+
     pub update_checking: bool,
     pub update_installing: bool,
     pub update_available: Option<String>,
@@ -267,6 +274,8 @@ pub struct NotchApp {
     pub power_watcher: PowerWatcher,
     pub media_service: Option<MediaService>,
     pub audio_service: Option<AudioService>,
+    pub action_service: Option<SystemActionService>,
+    pub sysinfo_service: Option<SystemMonitorService>,
     pub lyrics_service: Arc<LyricsService>,
     pub stop_flag: Arc<AtomicBool>,
     pub online_sync: Arc<(Mutex<OnlineSyncConfig>, Condvar)>,
@@ -296,7 +305,6 @@ pub struct NotchApp {
     pub bench_variant: Option<String>,
     pub shots_dir: Option<PathBuf>,
     pub frame_timings: FrameTimings,
-    pub bench_started_at: Instant,
     pub bench_cycle: i32,
     pub bench_step: usize,
     pub bench_next_step_at: Option<Instant>,
@@ -316,16 +324,22 @@ impl NotchApp {
             && (!self.camera_apps.is_empty() || !self.mic_apps.is_empty())
     }
 
+    pub fn is_dragging_slider(&self) -> bool {
+        self.seeking || self.action_slider_drag.is_some()
+    }
+
+    pub fn sync_sysinfo_active(&self) {
+        if let Some(ref svc) = self.sysinfo_service {
+            svc.set_active(self.expanded && self.page == NotchPage::System && self.is_visible());
+        }
+    }
+
     pub fn open_external_url(url: &str) {
         open_url(url);
     }
 
     pub fn open_local_path(path: &str) {
         mochi_winrt::http::open_local_path(path);
-    }
-
-    pub fn log_info(area: &str, msg: &str) {
-        Log::info(area, msg);
     }
 
     pub fn current_online_config(&self) -> OnlineSyncConfig {

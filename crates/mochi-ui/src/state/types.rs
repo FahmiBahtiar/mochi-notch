@@ -11,7 +11,7 @@ pub const COMPACT_IDLE_WEATHER: (f64, f64) = (180.0, 30.0);
 pub const COMPACT_MEDIA: (f64, f64) = (260.0, 32.0);
 pub const COMPACT_EVENT: (f64, f64) = (300.0, 32.0);
 pub const COMPACT_EVENT_TIMER: (f64, f64) = (380.0, 32.0);
-pub const EXPANDED_WIDTH: f64 = 520.0;
+pub const EXPANDED_WIDTH: f64 = 560.0;
 pub const EXPANDED_SHORT: (f64, f64) = (EXPANDED_WIDTH, 224.0);
 pub const EXPANDED_WIDE: (f64, f64) = (760.0, 224.0);
 pub const COMPACT_AMBIENT: (f64, f64) = (120.0, 30.0);
@@ -20,14 +20,15 @@ pub const HUD_MIN_WIDTH: f64 = 340.0;
 pub const HUD_PADDING: f64 = 22.0;
 pub const HUD_HEIGHT: f64 = 36.0;
 pub const COMPACT_RADIUS: f64 = 15.0;
-pub const EXPANDED_RADIUS: f64 = 30.0;
+pub const EXPANDED_RADIUS: f64 = 28.0;
 pub const PEEK_WIDTH: f64 = 8.0;
 pub const PEEK_HEIGHT: f64 = 3.0;
 pub const PRIVACY_GAP: f64 = 8.0;
 pub const BUBBLE_WIDTH: f64 = 54.0;
 pub const BUBBLE_HEIGHT: f64 = 32.0;
 pub const BUBBLE_GAP: f64 = 6.0;
-pub const TAB_INACTIVE_W: f64 = 24.0;
+pub const TAB_COUNT: usize = 12;
+pub const TAB_INACTIVE_W: f64 = 20.0;
 pub const TAB_GAP: f64 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,6 +43,35 @@ pub enum NotchPage {
     Notifications = 7,
     Clipboard = 8,
     Weather = 9,
+    Action = 10,
+    System = 11,
+}
+
+impl NotchPage {
+    pub const ALL: [Self; TAB_COUNT] = [
+        Self::Media,
+        Self::Agenda,
+        Self::Focus,
+        Self::Water,
+        Self::Pray,
+        Self::Tasks,
+        Self::Shelf,
+        Self::Notifications,
+        Self::Clipboard,
+        Self::Weather,
+        Self::Action,
+        Self::System,
+    ];
+
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(Self::Media)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionSlider {
+    Volume,
+    Brightness,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,10 +108,6 @@ impl FrameTimings {
             moving: false,
             pending: String::new(),
         }
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.path.is_some()
     }
 
     pub fn begin(&mut self, label: &str, cycle: i32) {
@@ -225,6 +251,67 @@ pub enum HoverTarget {
     PrayLocateBtn,
     PrayPickPlace(usize),
     PrayClosePicker,
+    ActionVolumeMute,
+    ActionVolumeSlider,
+    ActionBrightnessSlider,
+    ActionOutputCycle,
+    ActionWifi,
+    ActionBluetooth,
+    ActionMic,
+    ActionKeepAwake,
+    ActionDarkMode,
+    ActionPowerPlan,
+    ActionLock,
+    ActionDisplayOff,
+    ActionSleep,
+    ActionWinSettings,
+    SystemSubTab(usize),
+    SystemOverviewCard(usize),
+}
+
+/// What a hover evaluation should do, given whether the hit map was usable.
+///
+/// `HoverTarget::None` is ambiguous: it means "cursor left" only when the map
+/// was usable. While a spring is in flight the map is deliberately stale, and
+/// the same `None` means "unknown" — treating it as a leave collapsed panels
+/// the user had just opened (and, inverted, discarded genuine leaves).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoverTransition {
+    /// Keep the previous hover target; arm and clear nothing.
+    Hold,
+    /// Cursor is on a target while collapsed: arm the expand delay.
+    EnterCollapsed,
+    /// Cursor is on a target while expanded: cancel any collapse.
+    HoverInside,
+    /// Cursor provably left while expanded: arm the collapse delay.
+    LeaveExpanded,
+}
+
+impl HoverTransition {
+    pub fn from(
+        expanded: bool,
+        previous: HoverTarget,
+        target: HoverTarget,
+        entered_edge: bool,
+        map_usable: bool,
+    ) -> Self {
+        if !map_usable {
+            return Self::Hold;
+        }
+        if target == HoverTarget::None {
+            if expanded && previous != HoverTarget::None {
+                return Self::LeaveExpanded;
+            }
+            return Self::Hold;
+        }
+        if expanded {
+            return Self::HoverInside;
+        }
+        if entered_edge || previous == HoverTarget::None || previous == HoverTarget::Bubble {
+            return Self::EnterCollapsed;
+        }
+        Self::Hold
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

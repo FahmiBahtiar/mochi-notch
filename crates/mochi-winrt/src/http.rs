@@ -33,16 +33,105 @@ impl Drop for WinHttpHandle {
     }
 }
 
-pub fn http_request(
+struct SentRequest {
+    // Drop order matters: close request before connection before session.
+    req: WinHttpHandle,
+    _conn: WinHttpHandle,
+    _session: WinHttpHandle,
+    status: u32,
+}
+
+fn validate_http_url(url_str: &str) -> Result<Url, String> {
+    let parsed = Url::parse(url_str).map_err(|e| e.to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Unsupported URL scheme".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("missing host".to_string());
+    }
+    Ok(parsed)
+}
+
+fn validate_method(method: &str) -> Result<(), String> {
+    if method.is_empty()
+        || method.bytes().any(|b| {
+            b <= 0x20
+                || b >= 0x7f
+                || matches!(
+                    b,
+                    b'(' | b')'
+                        | b'<'
+                        | b'>'
+                        | b'@'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'='
+                        | b'{'
+                        | b'}'
+                )
+        })
+    {
+        return Err("Invalid HTTP method".to_string());
+    }
+    Ok(())
+}
+
+fn validate_header(name: &str, value: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name
+            .chars()
+            .any(|c| c.is_control() || c == ':' || c.is_whitespace())
+        || value.chars().any(|c| c != '\t' && c.is_control())
+    {
+        return Err("Invalid header".to_string());
+    }
+    Ok(())
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn filter_redirect_headers<'a>(
+    headers: &[(&'a str, &'a str)],
+    from: &Url,
+    to: &Url,
+) -> Vec<(&'a str, &'a str)> {
+    if same_origin(from, to) {
+        return headers.to_vec();
+    }
+    headers
+        .iter()
+        .copied()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("cookie")
+                && !k.eq_ignore_ascii_case("proxy-authorization")
+        })
+        .collect()
+}
+
+fn send_winhttp_request(
     method: &str,
-    url_str: &str,
+    parsed: &Url,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
     timeout_ms: i32,
-) -> Result<HttpResponse, String> {
-    let parsed = Url::parse(url_str).map_err(|e| e.to_string())?;
+) -> Result<SentRequest, String> {
+    validate_method(method)?;
     let host = parsed.host_str().ok_or("missing host")?;
-    let is_https = parsed.scheme().eq_ignore_ascii_case("https");
+    let is_https = parsed.scheme() == "https";
     let port = parsed
         .port_or_known_default()
         .unwrap_or(if is_https { 443 } else { 80 });
@@ -51,6 +140,12 @@ pub fn http_request(
         path.push('?');
         path.push_str(q);
     }
+
+    let body_len = match body {
+        Some(b) if !b.is_empty() => u32::try_from(b.len())
+            .map_err(|_| "HTTP request body exceeds maximum size".to_string())?,
+        _ => 0,
+    };
 
     let ua = to_wide("Mochi/1.0");
     // SAFETY: `ua` is NUL-terminated UTF-16.
@@ -66,10 +161,12 @@ pub fn http_request(
     if session.is_null() {
         return Err("WinHttpOpen failed".to_string());
     }
-    let _session_guard = WinHttpHandle(session);
+    let session_guard = WinHttpHandle(session);
     // SAFETY: `session` is valid.
-    unsafe {
-        let _ = WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+    if unsafe { WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms) }
+        .is_err()
+    {
+        return Err("WinHttpSetTimeouts failed".to_string());
     }
 
     let host_w = to_wide(host);
@@ -78,7 +175,7 @@ pub fn http_request(
     if conn.is_null() {
         return Err("WinHttpConnect failed".to_string());
     }
-    let _conn_guard = WinHttpHandle(conn);
+    let conn_guard = WinHttpHandle(conn);
 
     let method_w = to_wide(method);
     let path_w = to_wide(&path);
@@ -102,18 +199,18 @@ pub fn http_request(
     if req.is_null() {
         return Err("WinHttpOpenRequest failed".to_string());
     }
-    let _req_guard = WinHttpHandle(req);
+    let req_guard = WinHttpHandle(req);
 
     let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
     // SAFETY: `req` is valid and `policy` is a 4-byte DWORD option value.
-    unsafe {
-        let _ = WinHttpSetOption(Some(req), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy));
+    if unsafe { WinHttpSetOption(Some(req), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy)) }
+        .is_err()
+    {
+        return Err("WinHttpSetOption failed".to_string());
     }
 
     for (k, v) in headers {
-        if k.chars().any(|c| c == '\r' || c == '\n') || v.chars().any(|c| c == '\r' || c == '\n') {
-            return Err("Invalid header".to_string());
-        }
+        validate_header(k, v)?;
         let line = to_wide(&format!("{k}: {v}\r\n"));
         // SAFETY: `req` and `line` are valid; slice excludes trailing NUL.
         if unsafe {
@@ -125,12 +222,12 @@ pub fn http_request(
         }
     }
 
-    let (ptr, len) = match body {
-        Some(b) if !b.is_empty() => (Some(b.as_ptr().cast::<c_void>()), b.len() as u32),
-        _ => (None, 0),
+    let ptr = match body {
+        Some(b) if body_len > 0 => Some(b.as_ptr().cast::<c_void>()),
+        _ => None,
     };
-    // SAFETY: `req` and optional `ptr` (`len` bytes) are valid for the synchronous send.
-    if unsafe { WinHttpSendRequest(req, None, ptr, len, len, 0) }.is_err() {
+    // SAFETY: `req` and optional `ptr` (`body_len` bytes) are valid for the synchronous send.
+    if unsafe { WinHttpSendRequest(req, None, ptr, body_len, body_len, 0) }.is_err() {
         return Err("WinHttpSendRequest failed".to_string());
     }
     // SAFETY: `req` is valid.
@@ -156,13 +253,34 @@ pub fn http_request(
         return Err("WinHttpQueryHeaders failed".to_string());
     }
 
+    Ok(SentRequest {
+        req: req_guard,
+        _conn: conn_guard,
+        _session: session_guard,
+        status,
+    })
+}
+
+pub fn http_request(
+    method: &str,
+    url_str: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout_ms: i32,
+) -> Result<HttpResponse, String> {
+    let parsed = validate_http_url(url_str)?;
+    let sent = send_winhttp_request(method, &parsed, headers, body, timeout_ms)?;
+
     const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
     let mut out = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
     loop {
         let mut avail = 0u32;
-        // SAFETY: `req` is valid.
-        if unsafe { WinHttpQueryDataAvailable(req, &raw mut avail) }.is_err() || avail == 0 {
+        // SAFETY: `sent.req.0` is valid.
+        if unsafe { WinHttpQueryDataAvailable(sent.req.0, &raw mut avail) }.is_err() {
+            return Err("WinHttpQueryDataAvailable failed".to_string());
+        }
+        if avail == 0 {
             break;
         }
         let remaining = MAX_HTTP_BODY_BYTES.saturating_sub(out.len());
@@ -171,11 +289,20 @@ pub fn http_request(
         }
         let to_read = (avail as usize).min(chunk.len()).min(remaining) as u32;
         let mut read = 0u32;
-        // SAFETY: `req` is valid and `chunk` has at least `to_read` bytes.
-        if unsafe { WinHttpReadData(req, chunk.as_mut_ptr().cast(), to_read, &raw mut read) }
-            .is_err()
-            || read == 0
+        // SAFETY: `sent.req.0` is valid and `chunk` has at least `to_read` bytes.
+        if unsafe {
+            WinHttpReadData(
+                sent.req.0,
+                chunk.as_mut_ptr().cast(),
+                to_read,
+                &raw mut read,
+            )
+        }
+        .is_err()
         {
+            return Err("WinHttpReadData failed".to_string());
+        }
+        if read == 0 {
             break;
         }
         out.extend_from_slice(&chunk[..read as usize]);
@@ -185,7 +312,7 @@ pub fn http_request(
     }
 
     Ok(HttpResponse {
-        status,
+        status: sent.status,
         body: String::from_utf8_lossy(&out).into_owned(),
     })
 }
@@ -242,150 +369,54 @@ fn download_stream(
     sink: &mut dyn Write,
 ) -> Result<u64, String> {
     let mut current_url = url_str.to_string();
+    let mut active_headers: Vec<(&str, &str)> = headers.to_vec();
     for _hop in 0..=5 {
         if !allow_url(&current_url) {
             return Err("Untrusted download URL".to_string());
         }
-        let parsed = Url::parse(&current_url).map_err(|e| e.to_string())?;
-        let host = parsed.host_str().ok_or("missing host")?;
-        let is_https = parsed.scheme().eq_ignore_ascii_case("https");
-        let port = parsed
-            .port_or_known_default()
-            .unwrap_or(if is_https { 443 } else { 80 });
-        let mut path = parsed.path().to_string();
-        if let Some(q) = parsed.query() {
-            path.push('?');
-            path.push_str(q);
-        }
+        let parsed = validate_http_url(&current_url)?;
+        let sent = send_winhttp_request("GET", &parsed, &active_headers, None, timeout_ms)?;
 
-        let ua = to_wide("Mochi/1.0");
-        // SAFETY: `ua` is NUL-terminated UTF-16.
-        let session = unsafe {
-            WinHttpOpen(
-                PCWSTR(ua.as_ptr()),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                0,
-            )
-        };
-        if session.is_null() {
-            return Err("WinHttpOpen failed".to_string());
-        }
-        let _session_guard = WinHttpHandle(session);
-        // SAFETY: `session` is valid.
-        unsafe {
-            let _ = WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
-        }
-
-        let host_w = to_wide(host);
-        // SAFETY: `session` and `host_w` are valid.
-        let conn = unsafe { WinHttpConnect(session, PCWSTR(host_w.as_ptr()), port, 0) };
-        if conn.is_null() {
-            return Err("WinHttpConnect failed".to_string());
-        }
-        let _conn_guard = WinHttpHandle(conn);
-
-        let method_w = to_wide("GET");
-        let path_w = to_wide(&path);
-        let flags = if is_https {
-            WINHTTP_FLAG_SECURE
-        } else {
-            WINHTTP_OPEN_REQUEST_FLAGS(0)
-        };
-        // SAFETY: `conn`, `method_w`, and `path_w` are valid.
-        let req = unsafe {
-            WinHttpOpenRequest(
-                conn,
-                PCWSTR(method_w.as_ptr()),
-                PCWSTR(path_w.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                std::ptr::null(),
-                flags,
-            )
-        };
-        if req.is_null() {
-            return Err("WinHttpOpenRequest failed".to_string());
-        }
-        let _req_guard = WinHttpHandle(req);
-
-        let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
-        // SAFETY: `req` is valid and `policy` is a 4-byte DWORD option value.
-        unsafe {
-            let _ = WinHttpSetOption(Some(req), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy));
-        }
-
-        for (k, v) in headers {
-            if k.chars().any(|c| c == '\r' || c == '\n')
-                || v.chars().any(|c| c == '\r' || c == '\n')
-            {
-                return Err("Invalid header".to_string());
-            }
-            let line = to_wide(&format!("{k}: {v}\r\n"));
-            // SAFETY: `req` and `line` are valid.
-            if unsafe {
-                WinHttpAddRequestHeaders(req, &line[..line.len() - 1], WINHTTP_ADDREQ_FLAG_ADD)
-            }
-            .is_err()
-            {
-                return Err("WinHttpAddRequestHeaders failed".to_string());
-            }
-        }
-
-        // SAFETY: `req` is valid for synchronous GET.
-        if unsafe { WinHttpSendRequest(req, None, None, 0, 0, 0) }.is_err() {
-            return Err("WinHttpSendRequest failed".to_string());
-        }
-        // SAFETY: `req` is valid.
-        if unsafe { WinHttpReceiveResponse(req, std::ptr::null_mut()) }.is_err() {
-            return Err("WinHttpReceiveResponse failed".to_string());
-        }
-
-        let mut status = 0u32;
-        let mut status_len = std::mem::size_of::<u32>() as u32;
-        // SAFETY: `req` is valid and `status` is a 4-byte u32.
-        if unsafe {
-            WinHttpQueryHeaders(
-                req,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                PCWSTR::null(),
-                Some((&raw mut status).cast()),
-                &raw mut status_len,
-                std::ptr::null_mut(),
-            )
-        }
-        .is_err()
-        {
-            return Err("WinHttpQueryHeaders failed".to_string());
-        }
-
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            let loc = query_location_header(req).ok_or("Redirect missing Location header")?;
+        if matches!(sent.status, 301 | 302 | 303 | 307 | 308) {
+            let loc =
+                query_location_header(sent.req.0).ok_or("Redirect missing Location header")?;
             let next = parsed.join(&loc).map_err(|e| e.to_string())?;
+            active_headers = filter_redirect_headers(&active_headers, &parsed, &next);
             current_url = next.to_string();
             continue;
         }
 
-        if !(200..300).contains(&status) {
-            return Err(format!("HTTP {status}"));
+        if !(200..300).contains(&sent.status) {
+            return Err(format!("HTTP {}", sent.status));
         }
 
         let mut total = 0usize;
         let mut chunk = [0u8; 64 * 1024];
         loop {
             let mut avail = 0u32;
-            // SAFETY: `req` is valid.
-            if unsafe { WinHttpQueryDataAvailable(req, &raw mut avail) }.is_err() || avail == 0 {
+            // SAFETY: `sent.req.0` is valid.
+            if unsafe { WinHttpQueryDataAvailable(sent.req.0, &raw mut avail) }.is_err() {
+                return Err("WinHttpQueryDataAvailable failed".to_string());
+            }
+            if avail == 0 {
                 break;
             }
             let to_read = (avail as usize).min(chunk.len()) as u32;
             let mut read = 0u32;
-            // SAFETY: `req` is valid and `chunk` has at least `to_read` bytes.
-            if unsafe { WinHttpReadData(req, chunk.as_mut_ptr().cast(), to_read, &raw mut read) }
-                .is_err()
-                || read == 0
+            // SAFETY: `sent.req.0` is valid and `chunk` has at least `to_read` bytes.
+            if unsafe {
+                WinHttpReadData(
+                    sent.req.0,
+                    chunk.as_mut_ptr().cast(),
+                    to_read,
+                    &raw mut read,
+                )
+            }
+            .is_err()
             {
+                return Err("WinHttpReadData failed".to_string());
+            }
+            if read == 0 {
                 break;
             }
             let n = read as usize;
@@ -401,6 +432,15 @@ fn download_stream(
         return Ok(total as u64);
     }
     Err("Too many redirects".to_string())
+}
+
+fn ensure_parent_dir(dest: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 pub fn http_download_bytes(
@@ -423,9 +463,7 @@ pub fn http_download_to_file(
     max_bytes: usize,
     allow_url: fn(&str) -> bool,
 ) -> Result<u64, String> {
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+    ensure_parent_dir(dest)?;
     let file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
     let mut writer = std::io::BufWriter::new(file);
     let res = download_stream(
@@ -454,7 +492,9 @@ pub fn is_safe_external_url(url: &str) -> bool {
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("ms-settings:") {
-        return trimmed.len() > "ms-settings:".len();
+        return !trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\'');
     }
     let Ok(parsed) = Url::parse(trimmed) else {
         return false;
@@ -530,7 +570,14 @@ pub fn open_local_path(path: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_safe_external_url, is_safe_local_path};
+    use std::path::Path;
+
+    use url::Url;
+
+    use super::{
+        ensure_parent_dir, filter_redirect_headers, http_request, is_safe_external_url,
+        is_safe_local_path, validate_header, validate_http_url, validate_method,
+    };
 
     #[test]
     fn external_url_allows_only_https_loopback_http_and_ms_settings() {
@@ -538,7 +585,9 @@ mod tests {
         assert!(is_safe_external_url("http://127.0.0.1:8080/cb"));
         assert!(is_safe_external_url("http://localhost:3000/cb"));
         assert!(is_safe_external_url("http://[::1]:8080/cb"));
+        assert!(is_safe_external_url("ms-settings:"));
         assert!(is_safe_external_url("ms-settings:notifications"));
+        assert!(!is_safe_external_url("ms-settings:foo bar"));
         assert!(!is_safe_external_url("http://example.com/insecure"));
         assert!(!is_safe_external_url("file:///C:/Windows/System32/cmd.exe"));
         assert!(!is_safe_external_url("ms-msdt:/id PCWDiagnostic"));
@@ -554,5 +603,61 @@ mod tests {
         assert!(!is_safe_local_path("//attacker/share/file.txt"));
         assert!(!is_safe_local_path("https://example.com"));
         assert!(!is_safe_local_path("ms-msdt:foo"));
+    }
+
+    #[test]
+    fn http_validation_rejects_non_http_schemes_and_invalid_methods_or_headers() {
+        assert!(validate_http_url("https://api.github.com/repos").is_ok());
+        assert!(validate_http_url("http://127.0.0.1:8080/cb").is_ok());
+        assert!(validate_http_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_http_url("ftp://example.com/file").is_err());
+        assert!(http_request("GET", "file:///C:/Windows/win.ini", &[], None, 1000).is_err());
+
+        assert!(validate_method("GET").is_ok());
+        assert!(validate_method("POST").is_ok());
+        assert!(validate_method("").is_err());
+        assert!(validate_method("GET\0").is_err());
+        assert!(validate_method("GET /").is_err());
+
+        assert!(validate_header("Accept", "application/json").is_ok());
+        assert!(validate_header("X-Tab", "a\tb").is_ok());
+        assert!(validate_header("", "val").is_err());
+        assert!(validate_header("Bad:Name", "val").is_err());
+        assert!(validate_header("X-Test", "bad\r\nInjected: 1").is_err());
+        assert!(validate_header("X-Test", "bad\0val").is_err());
+    }
+
+    #[test]
+    fn redirect_headers_strip_credentials_across_origins() {
+        let headers = [
+            ("Authorization", "Bearer secret"),
+            ("Cookie", "sid=123"),
+            ("Proxy-Authorization", "Basic abc"),
+            ("Accept", "application/octet-stream"),
+        ];
+        let origin = Url::parse("https://github.com/a/b").unwrap();
+        let same = Url::parse("https://github.com/c/d").unwrap();
+        let other_host = Url::parse("https://objects.githubusercontent.com/asset").unwrap();
+        let other_port = Url::parse("https://github.com:8443/c/d").unwrap();
+
+        assert_eq!(filter_redirect_headers(&headers, &origin, &same).len(), 4);
+        assert_eq!(
+            filter_redirect_headers(&headers, &origin, &other_host),
+            vec![("Accept", "application/octet-stream")]
+        );
+        assert_eq!(
+            filter_redirect_headers(&headers, &origin, &other_port),
+            vec![("Accept", "application/octet-stream")]
+        );
+    }
+
+    #[test]
+    fn ensure_parent_dir_handles_bare_filename_and_nested_paths() {
+        assert!(ensure_parent_dir(Path::new("installer.exe")).is_ok());
+        let dir = std::env::temp_dir().join(format!("mochi-http-dir-{}", std::process::id()));
+        let nested = dir.join("sub").join("file.bin");
+        assert!(ensure_parent_dir(&nested).is_ok());
+        assert!(dir.join("sub").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

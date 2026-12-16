@@ -1,161 +1,173 @@
 use chrono::Local;
 
-use crate::d2d::{D2dFactories, D2dSurface, FontKind, HAlign, VAlign};
-use crate::features::widgets::render::{draw_circle_button, draw_day_bars, draw_pill_button};
-use crate::render::{HitMap, RectF};
+use crate::d2d::{FontKind, HAlign, TextStyle, VAlign};
+use crate::features::widgets::render::{
+    draw_circle_button, draw_day_bars, draw_pill_button, rounded_rect_geom,
+};
+use crate::render::{RectF, RenderCtx};
 use crate::state::{HoverTarget, NotchApp};
 use crate::theme::{
-    TEXT_PRIMARY, TEXT_SECONDARY, TRACK, WATER_BRUSH, WATER_PAST_BRUSH, WATER_SUBTLE_FILL,
+    EDGE_STROKE, HAIRLINE, RECESSED_BG, SIGNAL_AMBER, SIGNAL_SOFT, SURFACE_HI, TEXT_HINT,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
-#[expect(clippy::too_many_arguments, reason = "renders water page")]
-pub(crate) fn draw_water_page(
-    app: &NotchApp,
-    factories: &D2dFactories,
-    surf: &mut D2dSurface,
-    hits: &mut HitMap,
-    px: f32,
-    py: f32,
-    pw: f32,
-    ph: f32,
-    interactive: bool,
-) {
-    let wx = px + 24.0;
-    let wy = py;
-    let ww = pw - 48.0;
-    let wh = ph - 16.0;
+pub(crate) fn draw_water_page(app: &NotchApp, ctx: &mut RenderCtx<'_>, rect: RectF) {
+    let wx = rect.x + 20.0;
+    let wy = rect.y + 6.0;
+    let ww = rect.w - 40.0;
+    let wh = (rect.h - 14.0).max(110.0);
     let s = app.lang.strings();
 
-    let right_w = 84.0;
-    let rx = wx + ww - right_w;
-    let ry = wy + (wh - 114.0) / 2.0;
-    let btn_x = rx + (right_w - 58.0) / 2.0;
-    draw_circle_button(
-        factories,
-        surf,
-        btn_x,
-        ry,
-        58.0,
-        "\u{EB42}",
-        24.0,
-        WATER_SUBTLE_FILL,
-        WATER_BRUSH,
-        app.hover == HoverTarget::WaterDrink,
-        app.pressed == HoverTarget::WaterDrink,
-    );
-    if interactive {
-        hits.push(
-            RectF {
-                x: btn_x,
-                y: ry,
-                w: 58.0,
-                h: 58.0,
-            },
-            HoverTarget::WaterDrink,
-        );
-    }
-    let cup_s = format!("+{} ml", app.store.data.water.cup_ml);
-    surf.draw_text(
-        factories,
-        &cup_s,
-        rx,
-        ry + 62.0,
-        right_w,
-        16.0,
-        FontKind::Ui,
-        12.0,
-        false,
-        TEXT_PRIMARY,
-        HAlign::Center,
-        VAlign::Top,
-        false,
-        false,
-        false,
-        false,
-    );
-    let undo_w = (factories
-        .measure_text(s.water_undo, FontKind::Ui, 12.0, false, false, 100.0, false)
-        .0
-        + 24.0)
-        .max(64.0);
-    let ux = rx + (right_w - undo_w) / 2.0;
-    let uy = ry + 86.0;
-    draw_pill_button(
-        factories,
-        surf,
-        ux,
-        uy,
-        undo_w,
-        28.0,
-        None,
-        s.water_undo,
-        false,
-        app.hover == HoverTarget::WaterUndo,
-        app.pressed == HoverTarget::WaterUndo,
-    );
-    if interactive {
-        hits.push(
-            RectF {
-                x: ux,
-                y: uy,
-                w: undo_w,
-                h: 28.0,
-            },
-            HoverTarget::WaterUndo,
-        );
-    }
-
-    let lw = (rx - 24.0 - wx).max(100.0);
-    let ly = wy + (wh - 104.0) / 2.0;
     let today_ml = app.water_today_ml();
-    let goal_ml = app.store.data.water.goal_ml;
+    let goal_ml = app.store.data.water.goal_ml.max(1);
+    let frac = (f64::from(today_ml) / f64::from(goal_ml)).clamp(0.0, 1.0) as f32;
+    let pct = (frac * 100.0).round() as i32;
+
+    // Left: Curved Liquid Vessel Tank (92px wide)
+    let tank_w = 92.0_f32;
+    let tank_h = wh;
+    let tank_r = 26.0_f32;
+    let tank_rect = RectF::new(wx, wy, tank_w, tank_h);
+    ctx.surf.fill_rounded_rect(tank_rect, tank_r, RECESSED_BG);
+    if let Some(tgeom) = rounded_rect_geom(ctx.factories, wx, wy, tank_w, tank_h, tank_r) {
+        let fill_h = (tank_h * frac).max(if today_ml > 0 { 18.0 } else { 0.0 });
+        if fill_h > 0.5 {
+            let fy = wy + tank_h - fill_h;
+            ctx.surf.push_layer(tank_rect, 1.0, Some(&tgeom), None);
+            ctx.surf.fill_rect(wx, fy, tank_w, fill_h, SIGNAL_SOFT);
+            ctx.surf.fill_rect(wx, fy, tank_w, 2.0, SIGNAL_AMBER);
+            ctx.surf.pop_layer();
+        }
+    }
+    ctx.surf
+        .draw_rounded_rect(tank_rect, tank_r, EDGE_STROKE, 1.0, None);
+    let pct_s = format!("{pct}%");
+    ctx.surf.draw_text(
+        ctx.factories,
+        &pct_s,
+        RectF::new(wx, wy + tank_h * 0.52, tank_w, 28.0),
+        TextStyle::new(FontKind::Num, 18.0, SIGNAL_AMBER)
+            .semibold()
+            .align(HAlign::Center, VAlign::Center)
+            .tabular(),
+    );
+
+    // Middle: Readout + Quick Add + Undo
+    let mx = wx + tank_w + 18.0;
+    let right_w = 148.0_f32;
+    let div_x = wx + ww - right_w - 16.0;
+    let mw = (div_x - 14.0 - mx).max(140.0);
+    let my = wy + (wh - 124.0) * 0.5;
+
+    ctx.surf.draw_text(
+        ctx.factories,
+        s.tab_water,
+        RectF::new(mx, my, mw, 16.0),
+        TextStyle::new(FontKind::Ui, 11.5, TEXT_HINT).align(HAlign::Left, VAlign::Top),
+    );
     let today_s = app.lang.format_int(i64::from(today_ml));
     let goal_s = format!(" / {} ml", app.lang.format_int(i64::from(goal_ml)));
-    let tw = factories
-        .measure_text(&today_s, FontKind::Display, 26.0, true, true, lw, false)
+    let tw = ctx
+        .factories
+        .measure_text(
+            &today_s,
+            mw,
+            TextStyle::measure(FontKind::Num, 30.0).semibold().tabular(),
+        )
         .0;
-    surf.draw_text(
-        factories,
+    ctx.surf.draw_text(
+        ctx.factories,
         &today_s,
-        wx,
-        ly,
-        tw + 4.0,
-        34.0,
-        FontKind::Display,
-        26.0,
-        true,
-        TEXT_PRIMARY,
-        HAlign::Left,
-        VAlign::Top,
-        true,
-        false,
-        false,
-        false,
+        RectF::new(mx, my + 18.0, tw + 4.0, 36.0),
+        TextStyle::new(FontKind::Num, 30.0, TEXT_PRIMARY)
+            .semibold()
+            .align(HAlign::Left, VAlign::Top)
+            .tabular(),
     );
-    surf.draw_text(
-        factories,
+    ctx.surf.draw_text(
+        ctx.factories,
         &goal_s,
-        wx + tw + 2.0,
-        ly + 12.0,
-        (lw - tw - 2.0).max(20.0),
-        20.0,
-        FontKind::Ui,
-        13.0,
-        false,
-        TEXT_SECONDARY,
-        HAlign::Left,
-        VAlign::Top,
-        false,
-        false,
-        false,
-        false,
+        RectF::new(mx + tw + 2.0, my + 31.0, (mw - tw - 2.0).max(20.0), 20.0),
+        TextStyle::new(FontKind::Ui, 12.5, TEXT_HINT)
+            .align(HAlign::Left, VAlign::Top)
+            .ellipsis(),
     );
 
-    let bar_y = ly + 40.0;
-    surf.fill_rounded_rect(wx, bar_y, lw, 6.0, 3.0, 3.0, TRACK);
-    let fill_w = lw * (f64::from(today_ml) / f64::from(goal_ml.max(1))).min(1.0) as f32;
-    surf.fill_rounded_rect(wx, bar_y, fill_w, 6.0, 3.0, 3.0, WATER_BRUSH);
+    let btn_y = my + 64.0;
+    let cup_s = format!("+{} ml", app.store.data.water.cup_ml);
+    let add_w = (ctx
+        .factories
+        .measure_text(
+            &cup_s,
+            120.0,
+            TextStyle::measure(FontKind::Ui, 12.0).semibold(),
+        )
+        .0
+        + 38.0)
+        .clamp(88.0, 124.0);
+    let add_rect = RectF::new(mx, btn_y, add_w, 30.0);
+    draw_pill_button(
+        ctx.factories,
+        ctx.surf,
+        add_rect,
+        Some("lucide:droplet"),
+        &cup_s,
+        true,
+        (
+            app.hover == HoverTarget::WaterDrink,
+            app.pressed == HoverTarget::WaterDrink,
+        ),
+    );
+    if ctx.interactive {
+        ctx.hits.push(add_rect, HoverTarget::WaterDrink);
+    }
 
+    let undo_rect = RectF::square(mx + add_w + 8.0, btn_y, 30.0);
+    draw_circle_button(
+        ctx.factories,
+        ctx.surf,
+        undo_rect,
+        "lucide:rotate-ccw",
+        12.0,
+        (SURFACE_HI, TEXT_SECONDARY),
+        (
+            app.hover == HoverTarget::WaterUndo,
+            app.pressed == HoverTarget::WaterUndo,
+        ),
+    );
+    if ctx.interactive {
+        ctx.hits.push(undo_rect, HoverTarget::WaterUndo);
+    }
+
+    let rem_txt = if app.store.data.water.reminders_enabled {
+        format!("Every {} min", app.store.data.water.reminder_minutes)
+    } else {
+        s.water_undo.to_string()
+    };
+    if app.store.data.water.reminders_enabled {
+        ctx.surf.draw_text(
+            ctx.factories,
+            &rem_txt,
+            RectF::new(mx, btn_y + 38.0, mw, 16.0),
+            TextStyle::new(FontKind::Ui, 11.5, TEXT_SECONDARY)
+                .align(HAlign::Left, VAlign::Top)
+                .ellipsis(),
+        );
+    }
+
+    // Vertical Hairline Divider
+    ctx.surf
+        .fill_rect(div_x, wy + 6.0, 1.0, (wh - 12.0).max(20.0), HAIRLINE);
+
+    // Right: 7-Day Rhythm
+    let rx = div_x + 16.0;
+    let ry = wy + (wh - 112.0) * 0.5;
+    ctx.surf.draw_text(
+        ctx.factories,
+        "7-day rhythm",
+        RectF::new(rx, ry, right_w, 16.0),
+        TextStyle::new(FontKind::Ui, 11.0, TEXT_HINT).align(HAlign::Left, VAlign::Top),
+    );
     let today_date = Local::now().date_naive();
     let mut wdays = Vec::with_capacity(7);
     for i in 0..7 {
@@ -166,16 +178,12 @@ pub(crate) fn draw_water_page(
     }
     let wmax = wdays.iter().map(|x| x.1).fold(f64::from(goal_ml), f64::max);
     draw_day_bars(
-        factories,
-        surf,
+        ctx.factories,
+        ctx.surf,
         app.lang,
-        wx - 3.0,
-        bar_y + 16.0,
-        lw + 6.0,
-        30.0,
+        RectF::new(rx, ry + 24.0, right_w, 68.0),
         &wdays,
         wmax,
-        WATER_BRUSH,
-        WATER_PAST_BRUSH,
+        (SIGNAL_AMBER, SURFACE_HI),
     );
 }

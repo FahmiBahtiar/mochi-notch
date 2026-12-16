@@ -13,6 +13,8 @@ pub mod notifications;
 pub mod paths;
 pub mod pipe;
 pub mod strings;
+pub mod sysinfo;
+pub mod system_actions;
 pub mod tasks;
 pub mod updates;
 pub mod watchers;
@@ -31,6 +33,7 @@ pub use mochi_presence;
 pub use mochi_shelf;
 pub use mochi_spring;
 pub use mochi_store;
+pub use mochi_system;
 pub use mochi_tasks;
 pub use mochi_updates;
 pub use mochi_water;
@@ -108,5 +111,14 @@ mod tests {
     fn monitors_returns_at_least_one_display() {
         let all = Monitors::all(Language::En);
         assert!(!all.is_empty());
+    }
+
+    #[test]
+    fn sysinfo_probe_returns_cpu_and_memory() {
+        let snap = crate::sysinfo::probe_snapshot_once();
+        assert!(!snap.cpu.name.is_empty());
+        assert!(snap.cpu.logical_cores >= 1);
+        assert!(snap.memory.total_bytes > 0);
+        assert!(!snap.disk.volumes.is_empty());
     }
 }

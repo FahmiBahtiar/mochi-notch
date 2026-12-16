@@ -28,10 +28,10 @@ pub fn shelf_display_name(path: &str) -> String {
 }
 
 pub fn dedup_shelf_paths(existing: &[String], incoming: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for p in incoming {
         if existing.iter().any(|x| x.eq_ignore_ascii_case(p))
-            || out.iter().any(|x: &String| x.eq_ignore_ascii_case(p))
+            || out.iter().any(|x| x.eq_ignore_ascii_case(p))
         {
             continue;
         }

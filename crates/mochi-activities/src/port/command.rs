@@ -90,6 +90,22 @@ fn get_opt_str<'a>(
     }
 }
 
+/// Parses and validates a JSON activity request payload.
+///
+/// # Errors
+///
+/// Returns an error message if the JSON is malformed, nested too deeply, or has invalid fields.
+///
+/// # Examples
+///
+/// ```
+/// use mochi_activities::port::{ActivityOp, ActivityState, parse_activity_request};
+///
+/// let req = parse_activity_request(r#"{"op":"set","id":"build","title":"Cargo","state":"running"}"#).unwrap();
+/// assert_eq!(req.op, ActivityOp::Set);
+/// assert_eq!(req.state, ActivityState::Running);
+/// assert!(parse_activity_request("{bad").is_err());
+/// ```
 pub fn parse_activity_request(json_str: &str) -> Result<ParsedActivityRequest, String> {
     let doc: Value = serde_json::from_str(json_str).map_err(|_| "not valid JSON".to_string())?;
     if json_depth_exceeds(&doc, 0, 4) {

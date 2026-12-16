@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use mochi_system::actions::{AudioEndpointInfo, clamp_volume};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::{
@@ -39,11 +40,38 @@ const PKEY_AUDIO_ENDPOINT_FORM_FACTOR: PROPERTYKEY = PROPERTYKEY {
     pid: 0,
 };
 
+const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+#[windows_core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+unsafe trait IPolicyConfig: windows_core::IUnknown {
+    fn get_mix_format(&self) -> windows_core::HRESULT;
+    fn get_device_format(&self) -> windows_core::HRESULT;
+    fn reset_device_format(&self) -> windows_core::HRESULT;
+    fn set_device_format(&self) -> windows_core::HRESULT;
+    fn get_processing_period(&self) -> windows_core::HRESULT;
+    fn set_processing_period(&self) -> windows_core::HRESULT;
+    fn get_share_mode(&self) -> windows_core::HRESULT;
+    fn set_share_mode(&self) -> windows_core::HRESULT;
+    fn get_property_value(&self) -> windows_core::HRESULT;
+    fn set_property_value(&self) -> windows_core::HRESULT;
+    fn set_default_endpoint(&self, device_id: PCWSTR, role: ERole) -> windows_core::HRESULT;
+    fn set_endpoint_visibility(&self) -> windows_core::HRESULT;
+}
+
 #[derive(Debug, Clone)]
 pub enum AudioEvent {
     Hud(HudMessage),
     MicMuteChanged(bool),
     MicAppsChanged(Vec<String>),
+    RenderVolumeChanged {
+        volume: f32,
+        muted: bool,
+    },
+    RenderDevicesChanged {
+        active_name: String,
+        active_headphones: bool,
+        devices: Vec<AudioEndpointInfo>,
+    },
 }
 
 #[implement(IAudioEndpointVolumeCallback)]
@@ -184,6 +212,11 @@ enum AudioCmd {
     ToggleMicMute,
     RefreshMicApps,
     RebindMicDevices,
+    SetMasterVolume(f32),
+    ToggleMasterMute,
+    SetDefaultRenderDevice(String),
+    CycleRenderDevice,
+    RefreshRenderState,
 }
 
 pub struct AudioService {
@@ -239,6 +272,28 @@ impl AudioService {
     pub fn refresh_mic_apps(&self) {
         let _ = self.cmd_tx.try_send(AudioCmd::RefreshMicApps);
     }
+
+    pub fn set_master_volume(&self, level: f32) {
+        let _ = self
+            .cmd_tx
+            .try_send(AudioCmd::SetMasterVolume(clamp_volume(level)));
+    }
+
+    pub fn toggle_master_mute(&self) {
+        let _ = self.cmd_tx.try_send(AudioCmd::ToggleMasterMute);
+    }
+
+    pub fn set_default_render_device(&self, id: String) {
+        let _ = self.cmd_tx.try_send(AudioCmd::SetDefaultRenderDevice(id));
+    }
+
+    pub fn cycle_render_device(&self) {
+        let _ = self.cmd_tx.try_send(AudioCmd::CycleRenderDevice);
+    }
+
+    pub fn refresh_render_state(&self) {
+        let _ = self.cmd_tx.try_send(AudioCmd::RefreshRenderState);
+    }
 }
 
 fn run_audio_loop(
@@ -268,6 +323,7 @@ fn run_audio_loop(
         }),
         on_topology_changed: Arc::new(move || {
             let _ = tx_top.try_send(AudioCmd::RebindMicDevices);
+            let _ = tx_top.try_send(AudioCmd::RefreshRenderState);
         }),
     }
     .into();
@@ -302,10 +358,25 @@ fn run_audio_loop(
                     if let Ok(vol) =
                         unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
                     {
+                        // SAFETY: Reading initial master volume and mute state.
+                        let init_level = unsafe { vol.GetMasterVolumeLevelScalar() }.unwrap_or(0.5);
+                        // SAFETY: Reading initial mute state.
+                        let init_muted = unsafe { vol.GetMute() }
+                            .map(|b| b.as_bool())
+                            .unwrap_or(false);
+                        on_event(AudioEvent::RenderVolumeChanged {
+                            volume: clamp_volume(init_level),
+                            muted: init_muted,
+                        });
+
                         let ev_cb = Arc::clone(&on_event);
                         let lang_cb = lang.clone();
                         let cb: IAudioEndpointVolumeCallback = VolumeCallback {
                             on_notify: Arc::new(move |level, muted| {
+                                ev_cb(AudioEvent::RenderVolumeChanged {
+                                    volume: clamp_volume(level),
+                                    muted,
+                                });
                                 ev_cb(AudioEvent::Hud(volume_message(level, muted, lang_cb.get())));
                             }),
                         }
@@ -316,9 +387,15 @@ fn run_audio_loop(
                         }
                     }
                     let changed = render_id.is_some() && render_id != id;
-                    render_id = id;
+                    render_id = id.clone();
+                    let (name, headphones) = describe_device(&dev, lang.get());
+                    let devices = enumerate_render_devices(&enumerator, id.as_deref(), lang.get());
+                    on_event(AudioEvent::RenderDevicesChanged {
+                        active_name: name.clone(),
+                        active_headphones: headphones,
+                        devices,
+                    });
                     if announce && changed {
-                        let (name, headphones) = describe_device(&dev, lang.get());
                         let mut msg = HudMessage::new(
                             if headphones {
                                 Glyphs::HEADPHONES
@@ -331,6 +408,72 @@ fn run_audio_loop(
                         on_event(AudioEvent::Hud(msg));
                     }
                 }
+            }
+            AudioCmd::SetMasterVolume(level) => {
+                let clamped = clamp_volume(level);
+                if let Some((ref vol, _)) = render_vol {
+                    // SAFETY: Setting master scalar volume on active render endpoint.
+                    unsafe {
+                        let _ = vol.SetMasterVolumeLevelScalar(clamped, &GUID::zeroed());
+                        if clamped > 0.001 {
+                            let _ = vol.SetMute(false, &GUID::zeroed());
+                        }
+                    }
+                }
+            }
+            AudioCmd::ToggleMasterMute => {
+                if let Some((ref vol, _)) = render_vol {
+                    // SAFETY: Reading and toggling mute state on active render endpoint.
+                    unsafe {
+                        let cur = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                        let _ = vol.SetMute(!cur, &GUID::zeroed());
+                    }
+                }
+            }
+            AudioCmd::SetDefaultRenderDevice(target_id) => {
+                let _ = set_default_audio_endpoint(&target_id);
+            }
+            AudioCmd::CycleRenderDevice => {
+                let devices =
+                    enumerate_render_devices(&enumerator, render_id.as_deref(), lang.get());
+                if devices.len() > 1 {
+                    let cur_idx = devices.iter().position(|d| d.is_default).unwrap_or(0);
+                    let next = &devices[(cur_idx + 1) % devices.len()];
+                    let _ = set_default_audio_endpoint(&next.id);
+                }
+            }
+            AudioCmd::RefreshRenderState => {
+                let (active_name, active_headphones) =
+                    // SAFETY: Querying default render endpoint.
+                    if let Ok(dev) = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }
+                    {
+                        render_id = device_id(&dev);
+                        if let Ok(vol) =
+                            // SAFETY: Activating IAudioEndpointVolume on render device.
+                            unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
+                        {
+                            // SAFETY: Reading master volume and mute state.
+                            let level = unsafe { vol.GetMasterVolumeLevelScalar() }.unwrap_or(0.5);
+                            // SAFETY: Reading mute state.
+                            let muted = unsafe { vol.GetMute() }
+                                .map(|b| b.as_bool())
+                                .unwrap_or(false);
+                            on_event(AudioEvent::RenderVolumeChanged {
+                                volume: clamp_volume(level),
+                                muted,
+                            });
+                        }
+                        describe_device(&dev, lang.get())
+                    } else {
+                        (lang.get().strings().hud_audio_output.to_string(), false)
+                    };
+                let devices =
+                    enumerate_render_devices(&enumerator, render_id.as_deref(), lang.get());
+                on_event(AudioEvent::RenderDevicesChanged {
+                    active_name,
+                    active_headphones,
+                    devices,
+                });
             }
             AudioCmd::RebindMicMute => {
                 if let Some((v, cb)) = mic_vol.take() {
@@ -525,6 +668,57 @@ fn device_id(dev: &IMMDevice) -> Option<String> {
     // SAFETY: `pw` was allocated by COM task allocator.
     unsafe { CoTaskMemFree(Some(pw.0.cast())) };
     s
+}
+
+fn enumerate_render_devices(
+    enumerator: &IMMDeviceEnumerator,
+    default_id: Option<&str>,
+    lang: Language,
+) -> Vec<AudioEndpointInfo> {
+    let mut out = Vec::new();
+    // SAFETY: Enumerating active audio render endpoints.
+    let Ok(col) = (unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }) else {
+        return out;
+    };
+    // SAFETY: Reading endpoint count.
+    let count = unsafe { col.GetCount() }.unwrap_or(0);
+    for i in 0..count {
+        // SAFETY: Accessing endpoint `i`.
+        let Ok(dev) = (unsafe { col.Item(i) }) else {
+            continue;
+        };
+        let Some(id) = device_id(&dev) else {
+            continue;
+        };
+        let (name, is_headphones) = describe_device(&dev, lang);
+        let is_default = default_id.is_some_and(|d| d == id);
+        out.push(AudioEndpointInfo {
+            id,
+            name,
+            is_headphones,
+            is_default,
+        });
+    }
+    out
+}
+
+fn set_default_audio_endpoint(device_id: &str) -> bool {
+    // SAFETY: CoCreateInstance creates the Windows PolicyConfigClient COM object.
+    let Ok(policy): windows_core::Result<IPolicyConfig> =
+        (unsafe { CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) })
+    else {
+        return false;
+    };
+    let wide = to_wide(device_id);
+    let mut ok = true;
+    for role in [eConsole, eMultimedia, eCommunications] {
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `policy` is a valid `IPolicyConfig` COM object.
+        let hr = unsafe { policy.set_default_endpoint(PCWSTR(wide.as_ptr()), role) };
+        if hr.is_err() {
+            ok = false;
+        }
+    }
+    ok
 }
 
 fn describe_device(dev: &IMMDevice, lang: Language) -> (String, bool) {

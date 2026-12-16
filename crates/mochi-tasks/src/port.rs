@@ -309,4 +309,58 @@ mod tests {
         assert_eq!(merged[2].id, None);
         assert_eq!(merged[2].google_id.as_deref(), Some("g-new"));
     }
+
+    #[test]
+    fn apply_remote_tasks_keeps_dirty_local_and_orders_done_last() {
+        let due_day = NaiveDate::from_ymd_opt(2026, 11, 26)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let local = vec![
+            LocalTaskInput {
+                id: "dirty-1".into(),
+                text: "Local edited".into(),
+                done: false,
+                due: None,
+                due_all_day: false,
+                reminded: false,
+                google_id: Some("g-dirty".into()),
+                dirty: true,
+            },
+            LocalTaskInput {
+                id: "removed-remotely".into(),
+                text: "Gone".into(),
+                done: false,
+                due: None,
+                due_all_day: false,
+                reminded: false,
+                google_id: Some("g-gone".into()),
+                dirty: false,
+            },
+        ];
+        let remote = vec![
+            RemoteTaskInput {
+                id: "g-dirty".into(),
+                title: "Stale remote".into(),
+                done: true,
+                due_date: Some(due_day),
+            },
+            RemoteTaskInput {
+                id: "g-done".into(),
+                title: "Completed remote".into(),
+                done: true,
+                due_date: Some(due_day),
+            },
+        ];
+        let merged = apply_remote_tasks(local, &remote, &[]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id.as_deref(), Some("dirty-1"));
+        assert_eq!(merged[0].text, "Local edited");
+        assert!(!merged[0].done);
+        assert_eq!(merged[1].google_id.as_deref(), Some("g-done"));
+        assert!(merged[1].done);
+        assert!(merged[1].due_all_day);
+        assert!(parse_dt("2026-11-26T09:30:00").is_some());
+        assert!(parse_dt("not-a-date").is_none());
+    }
 }

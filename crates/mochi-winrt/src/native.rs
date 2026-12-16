@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT};
 use windows::Win32::Graphics::Gdi::{
@@ -28,8 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, EnumWindows, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetIconInfo,
     GetWindow, GetWindowLongW, GetWindowThreadProcessId, HWND_TOPMOST, ICONINFO, IsIconic,
     IsWindow, IsWindowVisible, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos,
-    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows_core::{BOOL, PCWSTR};
 
@@ -62,15 +63,48 @@ pub fn get_idle_ms() -> u64 {
     }
 }
 
+fn first_visible_topmost_above(hwnd: HWND) -> Option<isize> {
+    let mut cur = hwnd;
+    for _ in 0..32 {
+        // SAFETY: `cur` is a valid HWND returned by `GetWindow`.
+        let Ok(prev) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else {
+            break;
+        };
+        if prev.is_invalid() {
+            break;
+        }
+        // SAFETY: Win32 window queries accept any HWND safely.
+        let (visible, topmost) = unsafe {
+            (
+                IsWindowVisible(prev).as_bool(),
+                (GetWindowLongW(prev, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0,
+            )
+        };
+        if visible && topmost {
+            return Some(prev.0 as isize);
+        }
+        cur = prev;
+    }
+    None
+}
+
 pub fn keep_topmost(hwnd: HWND) {
+    static UNOVERTAKABLE_PREV: AtomicIsize = AtomicIsize::new(0);
     // SAFETY: `hwnd` is a valid window handle owned by this process.
     unsafe {
         let is_topmost = (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0;
-        let has_topmost_above = GetWindow(hwnd, GW_HWNDPREV).is_ok_and(|prev| {
-            !prev.is_invalid() && (GetWindowLongW(prev, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0
-        });
-        if is_topmost && !has_topmost_above {
-            return;
+        let above = first_visible_topmost_above(hwnd);
+        if is_topmost {
+            match above {
+                None => {
+                    UNOVERTAKABLE_PREV.store(0, Ordering::Relaxed);
+                    return;
+                }
+                Some(prev_raw) if prev_raw == UNOVERTAKABLE_PREV.load(Ordering::Relaxed) => {
+                    return;
+                }
+                Some(_) => {}
+            }
         }
         let _ = SetWindowPos(
             hwnd,
@@ -79,8 +113,15 @@ pub fn keep_topmost(hwnd: HWND) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW,
         );
+        if let Some(after) = first_visible_topmost_above(hwnd)
+            && Some(after) == above
+        {
+            UNOVERTAKABLE_PREV.store(after, Ordering::Relaxed);
+        } else {
+            UNOVERTAKABLE_PREV.store(0, Ordering::Relaxed);
+        }
     }
 }
 

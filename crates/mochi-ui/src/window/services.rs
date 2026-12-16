@@ -13,6 +13,8 @@ use mochi_winrt::media::MediaService;
 use mochi_winrt::notifications::start_notification_watcher;
 use mochi_winrt::paths::{Glyphs, HudKind, HudMessage};
 use mochi_winrt::pipe::ActivityPipe;
+use mochi_winrt::sysinfo::SystemMonitorService;
+use mochi_winrt::system_actions::SystemActionService;
 use mochi_winrt::tasks::{fetch_google_task_lists, fetch_google_tasks};
 use mochi_winrt::updates::{
     cleanup_old_installers, fetch_latest_release_tag, launch_silent_installer,
@@ -52,12 +54,13 @@ pub(super) fn start_services(host: &mut WindowHost) {
         wake();
     }));
 
-    let (live_lang, stop, auth_arc, online_sync) = match host.app.try_borrow() {
+    let (live_lang, stop, auth_arc, online_sync, sysinfo_poll_ms) = match host.app.try_borrow() {
         Ok(a) => (
             a.live_lang.clone(),
             Arc::clone(&a.stop_flag),
             Arc::clone(&a.google_auth),
             Arc::clone(&a.online_sync),
+            a.store.data.settings.sysinfo_poll_ms,
         ),
         Err(_) => return,
     };
@@ -108,6 +111,25 @@ pub(super) fn start_services(host: &mut WindowHost) {
             wake();
         }),
     );
+
+    let tx_act = host.bg_tx.clone();
+    let action_svc = SystemActionService::start(
+        Arc::clone(&stop),
+        Arc::new(move |ev| {
+            let _ = tx_act.try_send(BgEvent::SystemAction(ev));
+            wake();
+        }),
+    );
+
+    let tx_sys = host.bg_tx.clone();
+    let sysinfo_svc = SystemMonitorService::start(
+        Arc::clone(&stop),
+        Arc::new(move |snap| {
+            let _ = tx_sys.try_send(BgEvent::SystemSnapshot(snap));
+            wake();
+        }),
+    );
+    sysinfo_svc.set_poll_ms(sysinfo_poll_ms);
 
     let tx_p = host.bg_tx.clone();
     let pipe = ActivityPipe::start(Arc::new(move |line| {
@@ -173,7 +195,7 @@ pub(super) fn start_services(host: &mut WindowHost) {
                     if let Ok((cals, evs)) =
                         fetch_calendars_and_events(&auth_arc, cfg.calendar_ids.as_deref())
                     {
-                        let _ = tx_online.send(BgEvent::CalendarLoaded(cals, evs));
+                        let _ = tx_online.try_send(BgEvent::CalendarLoaded(cals, evs));
                         wake();
                     }
                     last_cal_ids = cfg.calendar_ids.clone();
@@ -187,7 +209,7 @@ pub(super) fn start_services(host: &mut WindowHost) {
                         if let Some(lid) = lid
                             && let Ok(remote) = fetch_google_tasks(&auth_arc, &lid)
                         {
-                            let _ = tx_online.send(BgEvent::TasksLoaded(lists, lid, remote));
+                            let _ = tx_online.try_send(BgEvent::TasksLoaded(lists, lid, remote));
                             wake();
                         }
                     }
@@ -199,7 +221,7 @@ pub(super) fn start_services(host: &mut WindowHost) {
                 }
                 if weather_due && let Some((lat, lon)) = cfg.weather_coords {
                     let rep = fetch_weather(lat, lon, cfg.lang);
-                    let _ = tx_online.send(BgEvent::WeatherLoaded(rep));
+                    let _ = tx_online.try_send(BgEvent::WeatherLoaded(rep));
                     wake();
                     last_weather_cfg = cfg.weather_coords;
                 } else if cfg.weather_coords.is_none() {
@@ -208,7 +230,7 @@ pub(super) fn start_services(host: &mut WindowHost) {
                 if upd_due {
                     checked_updates = true;
                     let tag = fetch_latest_release_tag();
-                    let _ = tx_online.send(BgEvent::UpdateCheckDone {
+                    let _ = tx_online.try_send(BgEvent::UpdateCheckDone {
                         tag,
                         notify_hud: false,
                     });
@@ -233,6 +255,9 @@ pub(super) fn start_services(host: &mut WindowHost) {
     if let Ok(mut app) = host.app.try_borrow_mut() {
         app.media_service = Some(media);
         app.audio_service = Some(audio);
+        app.action_service = Some(action_svc);
+        app.sysinfo_service = Some(sysinfo_svc);
+        app.sync_sysinfo_active();
     }
     host._pipe = Some(pipe);
 }
@@ -281,7 +306,7 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
                         std::thread::spawn(move || {
                             std::thread::sleep(Duration::from_millis(700));
                             let lyr = svc.find(&title, &artist, &src, dur);
-                            let _ = tx.send(BgEvent::LyricsLoaded(tk_clone, lyr));
+                            let _ = tx.try_send(BgEvent::LyricsLoaded(tk_clone, lyr));
                             post_wake(hwnd_raw);
                         });
                     }
@@ -515,6 +540,16 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
             BgEvent::SystemNotification(ev) => {
                 if let Ok(mut app) = host.app.try_borrow_mut() {
                     app.handle_notification_event(ev, Some(&host.factories));
+                }
+            }
+            BgEvent::SystemAction(ev) => {
+                if let Ok(mut app) = host.app.try_borrow_mut() {
+                    app.handle_system_action_event(ev);
+                }
+            }
+            BgEvent::SystemSnapshot(snap) => {
+                if let Ok(mut app) = host.app.try_borrow_mut() {
+                    app.apply_system_snapshot(snap);
                 }
             }
         }

@@ -288,6 +288,16 @@ impl FocusController {
     }
 }
 
+/// Formats a focus duration in minutes into a compact human-readable label.
+///
+/// # Examples
+///
+/// ```
+/// use mochi_focus::port::format_focus_duration;
+///
+/// assert_eq!(format_focus_duration(25), "25 min");
+/// assert_eq!(format_focus_duration(90), "1h 30");
+/// ```
 pub fn format_focus_duration(minutes: i64) -> String {
     let m = minutes.clamp(0, 100_000);
     if m < 60 {

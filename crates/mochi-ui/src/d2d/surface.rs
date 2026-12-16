@@ -4,14 +4,16 @@ use std::path::Path;
 
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_BITMAP_PROPERTIES, D2D1_ELLIPSE, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_LAYER_OPTIONS_NONE,
-    D2D1_LAYER_PARAMETERS, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, ID2D1Bitmap, ID2D1DCRenderTarget,
-    ID2D1Geometry, ID2D1Layer, ID2D1LinearGradientBrush, ID2D1RadialGradientBrush,
+    D2D1_BITMAP_PROPERTIES, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Geometry, ID2D1Layer, ID2D1LinearGradientBrush,
     ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -24,9 +26,30 @@ use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows_core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use super::shapes::{CachedCurve, CachedLinearFill, LinearMaskKey, RadialBrushKey};
-use super::{D2dFactories, FontKind, HAlign, LruCache, VAlign};
-use crate::theme::{Color, DecodedFrame};
+use super::shapes::{CachedCurve, CachedLinearFill, LinearMaskKey};
+use super::{D2dFactories, LruCache, RectF, TextStyle};
+use crate::theme::{Color, DecodedFrame, GLASS_SPECULAR};
+
+/// Cache key for a vertical two-stop glass gradient: packed endpoints plus the
+/// rect-span endpoint coordinates the brush was built for.
+type GlassGradientKey = (u32, u32, u32, u32);
+
+fn pack_color(c: Color) -> u32 {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+fn d2d_color(c: Color) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: c.a,
+    }
+}
 
 pub struct D2dSurface {
     pub rt: ID2D1DCRenderTarget,
@@ -42,10 +65,10 @@ pub struct D2dSurface {
     solid_brush: Option<ID2D1SolidColorBrush>,
     pub(super) shadow_cache: LruCache<(u32, u8), [ID2D1Bitmap; 9]>,
     image_bitmaps: LruCache<u64, ID2D1Bitmap>,
-    pub(super) radial_brush_cache: RefCell<LruCache<RadialBrushKey, ID2D1RadialGradientBrush>>,
     pub(super) linear_mask_cache: RefCell<LruCache<LinearMaskKey, ID2D1LinearGradientBrush>>,
     pub(super) curve_cache: RefCell<Option<CachedCurve>>,
     pub(super) curve_fill_cache: RefCell<LruCache<CachedLinearFill, ID2D1LinearGradientBrush>>,
+    pub(super) glass_cache: RefCell<LruCache<GlassGradientKey, ID2D1LinearGradientBrush>>,
     layer_pool: Vec<ID2D1Layer>,
     pub(super) active_layers: Vec<Option<ID2D1Layer>>,
 }
@@ -99,10 +122,10 @@ impl D2dSurface {
             solid_brush,
             shadow_cache: LruCache::new(16),
             image_bitmaps: LruCache::new(32),
-            radial_brush_cache: RefCell::new(LruCache::new(32)),
             linear_mask_cache: RefCell::new(LruCache::new(16)),
             curve_cache: RefCell::new(None),
             curve_fill_cache: RefCell::new(LruCache::new(8)),
+            glass_cache: RefCell::new(LruCache::new(16)),
             layer_pool: Vec::new(),
             active_layers: Vec::new(),
         };
@@ -211,11 +234,9 @@ impl D2dSurface {
         true
     }
 
-    pub fn end_draw(&self) {
+    pub fn end_draw(&self) -> bool {
         // SAFETY: Matches `begin_draw`.
-        unsafe {
-            let _ = self.rt.EndDraw(None, None);
-        }
+        unsafe { self.rt.EndDraw(None, None) }.is_ok()
     }
 
     pub fn mem_dc(&self) -> HDC {
@@ -315,8 +336,10 @@ impl D2dSurface {
             }
         }
 
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
         let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), cw as u32, ch as u32);
@@ -359,62 +382,173 @@ impl D2dSurface {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "Direct2D rounded rect helper")]
-    pub fn fill_rounded_rect(&self, x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32, c: Color) {
-        if c.a <= 0.001 || w <= 0.0 || h <= 0.0 {
+    pub fn fill_rounded_rect(&self, rect: RectF, r: f32, c: Color) {
+        if c.a <= 0.001 || rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
         if let Some(b) = self.brush(c) {
             let rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + w,
-                    bottom: y + h,
+                    left: rect.x,
+                    top: rect.y,
+                    right: rect.x + rect.w,
+                    bottom: rect.y + rect.h,
                 },
-                radiusX: rx,
-                radiusY: ry,
+                radiusX: r,
+                radiusY: r,
             };
             // SAFETY: `self.rt` and `b` are valid.
             unsafe { self.rt.FillRoundedRectangle(&rr, &b) };
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Direct2D rounded rect stroke helper"
-    )]
     pub fn draw_rounded_rect(
         &self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        rx: f32,
-        ry: f32,
+        rect: RectF,
+        r: f32,
         c: Color,
         stroke_w: f32,
         stroke_style: Option<&ID2D1StrokeStyle>,
     ) {
-        if c.a <= 0.001 || w <= 0.0 || h <= 0.0 {
+        if c.a <= 0.001 || rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
         if let Some(b) = self.brush(c) {
             let rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + w,
-                    bottom: y + h,
+                    left: rect.x,
+                    top: rect.y,
+                    right: rect.x + rect.w,
+                    bottom: rect.y + rect.h,
                 },
-                radiusX: rx,
-                radiusY: ry,
+                radiusX: r,
+                radiusY: r,
             };
             // SAFETY: `self.rt` and `b` are valid.
             unsafe {
                 self.rt
                     .DrawRoundedRectangle(&rr, &b, stroke_w, stroke_style)
             };
+        }
+    }
+
+    /// Cached two-stop vertical gradient brush for Liquid Glass fills.
+    ///
+    /// Endpoints are expressed in the same coordinate space as the geometry
+    /// being filled (i.e. pre-transform), matching how `FillGeometry` applies
+    /// the current render-target transform to both geometry and brush.
+    pub fn vertical_gradient_brush(
+        &self,
+        top: Color,
+        bottom: Color,
+        y0: f32,
+        y1: f32,
+    ) -> Option<ID2D1LinearGradientBrush> {
+        if y1 <= y0 {
+            return None;
+        }
+        let key: GlassGradientKey = (
+            y0.to_bits(),
+            y1.to_bits(),
+            pack_color(top),
+            pack_color(bottom),
+        );
+        if let Some(b) = self.glass_cache.borrow_mut().get(&key) {
+            return Some(b);
+        }
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: d2d_color(top),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: d2d_color(bottom),
+            },
+        ];
+        // SAFETY: `self.rt` is valid; creating the gradient stop collection and brush.
+        let brush = unsafe {
+            let col = self
+                .rt
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .ok()?;
+            self.rt
+                .CreateLinearGradientBrush(
+                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: Vector2::new(0.0, y0),
+                        endPoint: Vector2::new(0.0, y1),
+                    },
+                    None,
+                    &col,
+                )
+                .ok()?
+        };
+        self.glass_cache.borrow_mut().insert(key, brush.clone());
+        Some(brush)
+    }
+
+    /// Fills `geom` with a vertical glass gradient. `y0`/`y1` are in the
+    /// geometry's local space (before the current transform).
+    pub fn fill_geometry_gradient(
+        &self,
+        geom: &ID2D1Geometry,
+        top: Color,
+        bottom: Color,
+        y0: f32,
+        y1: f32,
+    ) {
+        if top.a <= 0.001 && bottom.a <= 0.001 {
+            return;
+        }
+        if let Some(brush) = self.vertical_gradient_brush(top, bottom, y0, y1) {
+            // SAFETY: `self.rt`, `geom`, and `brush` are valid.
+            unsafe { self.rt.FillGeometry(geom, &brush, None) };
+        }
+    }
+
+    /// Fills a rounded rect (absolute coordinates) with a vertical glass gradient.
+    pub fn fill_rounded_rect_gradient(&self, rect: RectF, r: f32, top: Color, bottom: Color) {
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        if let Some(brush) = self.vertical_gradient_brush(top, bottom, rect.y, rect.y + rect.h) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.x,
+                    top: rect.y,
+                    right: rect.x + rect.w,
+                    bottom: rect.y + rect.h,
+                },
+                radiusX: r,
+                radiusY: r,
+            };
+            // SAFETY: `self.rt` and `brush` are valid.
+            unsafe { self.rt.FillRoundedRectangle(&rr, &brush) };
+        }
+    }
+
+    /// Specular sheen along the top of a rounded rect: a white gradient that
+    /// fades to transparent over the upper portion. `strength` scales alpha.
+    pub fn fill_glass_specular_rounded(&self, rect: RectF, r: f32, strength: f32) {
+        if rect.w <= 0.0 || rect.h <= 0.5 || strength <= 0.001 {
+            return;
+        }
+        let top = GLASS_SPECULAR.with_alpha(strength);
+        let fade = GLASS_SPECULAR.with_alpha(0.0);
+        let y1 = rect.y + (rect.h * 0.55).max(1.0);
+        if let Some(brush) = self.vertical_gradient_brush(top, fade, rect.y, y1) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.x,
+                    top: rect.y,
+                    right: rect.x + rect.w,
+                    bottom: rect.y + rect.h,
+                },
+                radiusX: r,
+                radiusY: r,
+            };
+            // SAFETY: `self.rt` and `brush` are valid.
+            unsafe { self.rt.FillRoundedRectangle(&rr, &brush) };
         }
     }
 
@@ -474,13 +608,10 @@ impl D2dSurface {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "Direct2D line helper")]
     pub fn draw_line(
         &self,
-        x1: f32,
-        y1: f32,
-        x2: f32,
-        y2: f32,
+        p0: (f32, f32),
+        p1: (f32, f32),
         c: Color,
         stroke_w: f32,
         stroke_style: Option<&ID2D1StrokeStyle>,
@@ -492,8 +623,8 @@ impl D2dSurface {
             // SAFETY: `self.rt` and `b` are valid.
             unsafe {
                 self.rt.DrawLine(
-                    Vector2::new(x1, y1),
-                    Vector2::new(x2, y2),
+                    Vector2::new(p0.0, p0.1),
+                    Vector2::new(p1.0, p1.1),
                     &b,
                     stroke_w,
                     stroke_style,
@@ -502,50 +633,22 @@ impl D2dSurface {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "DirectWrite text draw helper")]
-    pub fn draw_text(
-        &self,
-        factories: &D2dFactories,
-        text: &str,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        kind: FontKind,
-        size: f32,
-        semibold: bool,
-        color: Color,
-        halign: HAlign,
-        valign: VAlign,
-        tabular: bool,
-        wrap: bool,
-        ellipsis: bool,
-        strikethrough: bool,
-    ) {
-        if text.is_empty() || color.a <= 0.001 || w <= 0.0 || h <= 0.0 {
+    pub fn draw_text(&self, factories: &D2dFactories, text: &str, rect: RectF, style: TextStyle) {
+        if text.is_empty() || style.color.a <= 0.001 || rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
-        let Ok(layout) = factories.create_text_layout(
-            text,
-            kind,
-            size,
-            semibold,
-            w,
-            h,
-            halign,
-            valign,
-            tabular,
-            wrap,
-            ellipsis,
-            strikethrough,
-        ) else {
+        let Ok(layout) = factories.create_text_layout(text, rect.w, rect.h, style) else {
             return;
         };
-        if let Some(b) = self.brush(color) {
+        if let Some(b) = self.brush(style.color) {
             // SAFETY: `self.rt`, `layout`, and `b` are valid.
             unsafe {
-                self.rt
-                    .DrawTextLayout(Vector2::new(x, y), &layout, &b, Default::default());
+                self.rt.DrawTextLayout(
+                    Vector2::new(rect.x, rect.y),
+                    &layout,
+                    &b,
+                    Default::default(),
+                );
             }
         }
     }
@@ -576,39 +679,19 @@ impl D2dSurface {
         unsafe { self.rt.PopAxisAlignedClip() };
     }
 
-    #[expect(clippy::too_many_arguments, reason = "Direct2D layer push helper")]
     pub fn push_layer(
         &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
+        rect: RectF,
         opacity: f32,
         mask_geom: Option<&ID2D1Geometry>,
         mask_brush: Option<&ID2D1LinearGradientBrush>,
     ) {
-        self.push_layer_masked(
-            x,
-            y,
-            w,
-            h,
-            opacity,
-            mask_geom,
-            Matrix3x2::identity(),
-            mask_brush,
-        );
+        self.push_layer_masked(rect, opacity, mask_geom, Matrix3x2::identity(), mask_brush);
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Direct2D layer push helper with mask transform"
-    )]
     pub fn push_layer_masked(
         &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
+        rect: RectF,
         opacity: f32,
         mask_geom: Option<&ID2D1Geometry>,
         mask_transform: Matrix3x2,
@@ -630,10 +713,10 @@ impl D2dSurface {
         };
         let params = D2D1_LAYER_PARAMETERS {
             contentBounds: D2D_RECT_F {
-                left: x,
-                top: y,
-                right: x + w,
-                bottom: y + h,
+                left: rect.x,
+                top: rect.y,
+                right: rect.x + rect.w,
+                bottom: rect.y + rect.h,
             },
             geometricMask: std::mem::ManuallyDrop::new(mask_geom.cloned()),
             maskAntialiasMode:
@@ -685,10 +768,6 @@ impl D2dSurface {
                 )
                 .ok()
         }
-    }
-
-    pub fn get_cached_image(&mut self, id: u64) -> Option<ID2D1Bitmap> {
-        self.image_bitmaps.get(&id)
     }
 
     pub fn get_or_upload_bgra(

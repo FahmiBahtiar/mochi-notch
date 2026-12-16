@@ -1,7 +1,7 @@
 use mochi_winrt::lyrics::Lyrics;
 use mochi_winrt::media::MediaState;
 
-use crate::d2d::{D2dFactories, FontKind};
+use crate::d2d::{D2dFactories, FontKind, TextStyle};
 use crate::features::companion::state::CompanionMode;
 use crate::state::{COMPACT_MEDIA, NotchApp};
 use crate::theme::{Color, DEFAULT_ACCENT, MONOCHROME_ACCENT};
@@ -20,8 +20,12 @@ impl NotchApp {
         let gap = 6.0;
         let text_w = if let Some(f) = factories {
             f64::from(
-                f.measure_text(text, FontKind::Ui, 13.0, true, false, 600.0, false)
-                    .0,
+                f.measure_text(
+                    text,
+                    600.0,
+                    TextStyle::measure(FontKind::Ui, 13.0).semibold(),
+                )
+                .0,
             )
         } else {
             text.chars().count() as f64 * 7.5

@@ -3,7 +3,7 @@ use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use mochi_winrt::calendar::CalendarEvent;
 use mochi_winrt::strings::{fmt1, fmt2};
 
-use crate::d2d::{D2dFactories, FontKind};
+use crate::d2d::{D2dFactories, FontKind, TextStyle};
 use crate::state::{
     COMPACT_EVENT, COMPACT_EVENT_TIMER, COMPACT_IDLE, COMPACT_IDLE_TIMER, NotchApp,
 };
@@ -27,8 +27,12 @@ impl NotchApp {
             let t_str = format!("{:02}:{:02}", rem.as_secs() / 60, rem.as_secs() % 60);
             let tw = if let Some(f) = factories {
                 f64::from(
-                    f.measure_text(&t_str, FontKind::Ui, 12.0, true, true, 200.0, false)
-                        .0,
+                    f.measure_text(
+                        &t_str,
+                        200.0,
+                        TextStyle::measure(FontKind::Ui, 12.0).semibold().tabular(),
+                    )
+                    .0,
                 )
             } else {
                 36.0
@@ -38,8 +42,12 @@ impl NotchApp {
         let text = self.upcoming_text.as_deref().unwrap_or("");
         let text_w = if let Some(f) = factories {
             f64::from(
-                f.measure_text(text, FontKind::Ui, 13.0, true, false, 500.0, false)
-                    .0,
+                f.measure_text(
+                    text,
+                    500.0,
+                    TextStyle::measure(FontKind::Ui, 13.0).semibold(),
+                )
+                .0,
             )
         } else {
             text.chars().count() as f64 * 7.5

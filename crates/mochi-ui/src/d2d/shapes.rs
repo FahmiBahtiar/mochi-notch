@@ -1,16 +1,15 @@
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+    D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1Geometry,
-    ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1StrokeStyle,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1Geometry,
+    ID2D1LinearGradientBrush, ID2D1StrokeStyle,
 };
 use windows_core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use super::{D2dFactories, D2dSurface};
+use super::{D2dFactories, D2dSurface, RectF};
 use crate::theme::Color;
 
 pub(super) struct CachedCurve {
@@ -28,7 +27,6 @@ pub(super) struct CachedLinearFill {
     bot_rgba: u32,
 }
 
-pub(super) type RadialBrushKey = (u32, u32, u32, u32, u32, u32);
 pub(super) type LinearMaskKey = (u32, u32, u32, u32, Vec<(u32, u32)>);
 
 fn pack_color(c: Color) -> u32 {
@@ -40,49 +38,10 @@ fn pack_color(c: Color) -> u32 {
 }
 
 impl D2dSurface {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Direct2D quadratic Bezier curve helper"
-    )]
-    pub fn draw_quad_bezier(
-        &self,
-        factories: &D2dFactories,
-        x0: f32,
-        y0: f32,
-        cx: f32,
-        cy: f32,
-        x1: f32,
-        y1: f32,
-        c: Color,
-        stroke_w: f32,
-    ) {
-        self.draw_quad_bezier_styled(
-            factories,
-            x0,
-            y0,
-            cx,
-            cy,
-            x1,
-            y1,
-            c,
-            stroke_w,
-            Some(&factories.round_stroke),
-        );
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Direct2D styled quadratic Bezier curve helper"
-    )]
     pub fn draw_quad_bezier_styled(
         &self,
         factories: &D2dFactories,
-        x0: f32,
-        y0: f32,
-        cx: f32,
-        cy: f32,
-        x1: f32,
-        y1: f32,
+        pts: [(f32, f32); 3],
         c: Color,
         stroke_w: f32,
         stroke_style: Option<&ID2D1StrokeStyle>,
@@ -90,25 +49,21 @@ impl D2dSurface {
         if c.a <= 0.001 {
             return;
         }
-        if let Some(geom) = factories.build_quad_bezier_geometry(x0, y0, cx, cy, x1, y1) {
+        if let Some(geom) = factories.build_quad_bezier_geometry(pts) {
             self.draw_geometry(&geom, c, stroke_w, stroke_style);
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Direct2D smooth Bezier curve with vertical gradient fill"
-    )]
     pub fn draw_smooth_curve_with_fill(
         &self,
         factories: &D2dFactories,
         points: &[(f32, f32)],
         baseline_y: f32,
-        stroke_color: Color,
-        stroke_w: f32,
-        fill_top: Color,
-        fill_bottom: Color,
+        stroke: (Color, f32),
+        fill: (Color, Color),
     ) {
+        let (stroke_color, stroke_w) = stroke;
+        let (fill_top, fill_bottom) = fill;
         if points.len() < 2 {
             return;
         }
@@ -148,11 +103,12 @@ impl D2dSurface {
             }) else {
                 return;
             };
+            // SAFETY: `fill_path` and `stroke_path` are valid newly created path geometries.
             let (Ok(fsink), Ok(ssink)) = (unsafe { (fill_path.Open(), stroke_path.Open()) }) else {
                 return;
             };
             // SAFETY: Building closed fill path and open stroke path from `points`.
-            unsafe {
+            let closed_ok = unsafe {
                 fsink.BeginFigure(
                     Vector2::new(points[0].0, baseline_y),
                     D2D1_FIGURE_BEGIN_FILLED,
@@ -178,8 +134,10 @@ impl D2dSurface {
                 fsink.AddLine(Vector2::new(last.0, baseline_y));
                 fsink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 ssink.EndFigure(D2D1_FIGURE_END_OPEN);
-                let _ = fsink.Close();
-                let _ = ssink.Close();
+                fsink.Close().is_ok() && ssink.Close().is_ok()
+            };
+            if !closed_ok {
+                return;
             }
             let (Ok(fg), Ok(sg)) = (
                 fill_path.cast::<ID2D1Geometry>(),
@@ -262,34 +220,78 @@ impl D2dSurface {
 
         self.draw_geometry(
             &sgeom,
-            stroke_color.with_alpha(0.24),
-            stroke_w * 2.8,
-            Some(&factories.round_stroke),
-        );
-        self.draw_geometry(
-            &sgeom,
             stroke_color,
             stroke_w,
             Some(&factories.round_stroke),
         );
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Direct2D sculpted squircle eye helper"
-    )]
+    pub fn draw_svg_icon(
+        &self,
+        factories: &D2dFactories,
+        name: &str,
+        pos: (f32, f32),
+        size: f32,
+        color: Color,
+        stroke_w: f32,
+    ) -> bool {
+        if color.a <= 0.001 || size <= 0.5 {
+            return false;
+        }
+        let Some((geom, filled)) = factories.build_svg_geometry(name) else {
+            return false;
+        };
+        let scale = size / 24.0;
+        let mut prev = Matrix3x2::identity();
+        // SAFETY: `self.rt` is valid.
+        unsafe { self.rt.GetTransform(&raw mut prev) };
+        let m = Matrix3x2::scale(scale, scale) * Matrix3x2::translation(pos.0, pos.1) * prev;
+        self.set_transform(m);
+        if filled {
+            self.fill_geometry(&geom, color);
+        } else {
+            let sw = if stroke_w > 0.0 {
+                stroke_w / scale
+            } else {
+                2.0
+            };
+            self.draw_geometry(&geom, color, sw, Some(&factories.round_stroke));
+        }
+        self.set_transform(prev);
+        true
+    }
+
+    pub fn draw_notch_contour(
+        &self,
+        geom: &ID2D1Geometry,
+        rect: RectF,
+        ear: f32,
+        color: Color,
+        stroke_w: f32,
+    ) {
+        if color.a <= 0.001 {
+            return;
+        }
+        let mut prev = Matrix3x2::identity();
+        // SAFETY: `self.rt` is valid.
+        unsafe { self.rt.GetTransform(&raw mut prev) };
+        self.push_clip(rect.x - 1.0, 0.5, rect.w + 2.0 * ear + 2.0, rect.h + 1.0);
+        self.set_transform(Matrix3x2::translation(rect.x, 0.0) * prev);
+        self.draw_geometry(geom, color, stroke_w, None);
+        self.set_transform(prev);
+        self.pop_clip();
+    }
+
     pub fn fill_sculpted_eye(
         &self,
         factories: &D2dFactories,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
+        rect: RectF,
         r: f32,
-        drop_l: f32,
-        drop_r: f32,
+        drop: (f32, f32),
         c: Color,
     ) {
+        let RectF { x, y, w, h } = rect;
+        let (drop_l, drop_r) = drop;
         if c.a <= 0.001 || w <= 0.5 || h <= 0.5 {
             return;
         }
@@ -398,185 +400,6 @@ impl D2dSurface {
         }
         if let Ok(geom) = path.cast::<ID2D1Geometry>() {
             self.fill_geometry(&geom, c);
-        }
-    }
-
-    pub fn fill_sparkle(
-        &self,
-        factories: &D2dFactories,
-        cx: f32,
-        cy: f32,
-        r: f32,
-        rot_deg: f32,
-        c: Color,
-    ) {
-        if c.a <= 0.001 || r <= 0.5 {
-            return;
-        }
-        let mut prev = Matrix3x2::identity();
-        // SAFETY: `self.rt` is valid.
-        unsafe { self.rt.GetTransform(&raw mut prev) };
-        let m = Matrix3x2::scale(r, r)
-            * Matrix3x2::rotation(rot_deg)
-            * Matrix3x2::translation(cx, cy)
-            * prev;
-        self.set_transform(m);
-        if let Ok(geom) = factories.unit_sparkle_geom.cast::<ID2D1Geometry>() {
-            self.fill_geometry(&geom, c);
-        }
-        self.set_transform(prev);
-    }
-
-    pub fn create_radial_glow(
-        &self,
-        cx: f32,
-        cy: f32,
-        rx: f32,
-        ry: f32,
-        inner: Color,
-        outer: Color,
-    ) -> Option<ID2D1RadialGradientBrush> {
-        if rx <= 0.5 || ry <= 0.5 || (inner.a <= 0.001 && outer.a <= 0.001) {
-            return None;
-        }
-        let key: RadialBrushKey = (
-            cx.to_bits(),
-            cy.to_bits(),
-            rx.to_bits(),
-            ry.to_bits(),
-            pack_color(inner),
-            pack_color(outer),
-        );
-        if let Some(brush) = self.radial_brush_cache.borrow_mut().get(&key) {
-            return Some(brush);
-        }
-        let mid = inner.lerp(outer, 0.55).with_alpha(0.45);
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: D2D1_COLOR_F {
-                    r: inner.r,
-                    g: inner.g,
-                    b: inner.b,
-                    a: inner.a,
-                },
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.5,
-                color: D2D1_COLOR_F {
-                    r: mid.r,
-                    g: mid.g,
-                    b: mid.b,
-                    a: mid.a,
-                },
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: D2D1_COLOR_F {
-                    r: outer.r,
-                    g: outer.g,
-                    b: outer.b,
-                    a: outer.a,
-                },
-            },
-        ];
-        // SAFETY: `self.rt` is valid.
-        let brush = unsafe {
-            let col = self
-                .rt
-                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-                .ok()?;
-            self.rt
-                .CreateRadialGradientBrush(
-                    &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                        center: Vector2::new(cx, cy),
-                        gradientOriginOffset: Vector2::new(0.0, 0.0),
-                        radiusX: rx,
-                        radiusY: ry,
-                    },
-                    None,
-                    &col,
-                )
-                .ok()?
-        };
-        self.radial_brush_cache
-            .borrow_mut()
-            .insert(key, brush.clone());
-        Some(brush)
-    }
-
-    pub fn fill_radial_glow(&self, cx: f32, cy: f32, rx: f32, ry: f32, inner: Color, outer: Color) {
-        self.fill_radial_glow_opacity(cx, cy, rx, ry, inner, outer, 1.0);
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Direct2D radial glow helper with brush opacity"
-    )]
-    pub fn fill_radial_glow_opacity(
-        &self,
-        cx: f32,
-        cy: f32,
-        rx: f32,
-        ry: f32,
-        inner: Color,
-        outer: Color,
-        opacity: f32,
-    ) {
-        if opacity <= 0.001 {
-            return;
-        }
-        if let Some(brush) = self.create_radial_glow(cx, cy, rx, ry, inner, outer) {
-            let el = D2D1_ELLIPSE {
-                point: Vector2::new(cx, cy),
-                radiusX: rx,
-                radiusY: ry,
-            };
-            // SAFETY: `self.rt` and `brush` are valid.
-            unsafe {
-                brush.SetOpacity(opacity);
-                self.rt.FillEllipse(&el, &brush);
-            }
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Direct2D rounded rect radial glow helper"
-    )]
-    pub fn fill_rounded_rect_radial_glow(
-        &self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        r: f32,
-        cx: f32,
-        cy: f32,
-        rx: f32,
-        ry: f32,
-        inner: Color,
-        outer: Color,
-    ) {
-        if w <= 0.0 || h <= 0.0 {
-            return;
-        }
-        if let Some(brush) = self.create_radial_glow(cx, cy, rx, ry, inner, outer) {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + w,
-                    bottom: y + h,
-                },
-                radiusX: r,
-                radiusY: r,
-            };
-            // SAFETY: `self.rt` and `brush` are valid.
-            unsafe {
-                brush.SetOpacity(1.0);
-                self.rt.FillRoundedRectangle(&rr, &brush);
-            }
         }
     }
 

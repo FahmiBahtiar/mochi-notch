@@ -152,6 +152,8 @@
   <data name="Tab_Notifications" xml:space="preserve"><value>Notif</value></data>
   <data name="Tab_Clipboard" xml:space="preserve"><value>Klip</value></data>
   <data name="Tab_Weather" xml:space="preserve"><value>Cuaca</value></data>
+  <data name="Tab_Action" xml:space="preserve"><value>Aksi</value></data>
+  <data name="Tab_System" xml:space="preserve"><value>Sistem</value></data>
   <data name="Media_NothingPlaying" xml:space="preserve"><value>Tidak ada yang diputar</value></data>
   <data name="Weather_Clear" xml:space="preserve"><value>Cerah</value></data>
   <data name="Weather_MostlyClear" xml:space="preserve"><value>Cerah berawan</value></data>
@@ -278,4 +280,56 @@
   <data name="Pray_Next" xml:space="preserve"><value>Berikutnya</value></data>
   <data name="Pray_TimeNow" xml:space="preserve"><value>Waktu sholat: {0}</value></data>
   <data name="Pray_TimeSoon" xml:space="preserve"><value>{0} dalam {1} mnt</value></data>
+  <data name="Action_Volume" xml:space="preserve"><value>Volume</value></data>
+  <data name="Action_Brightness" xml:space="preserve"><value>Kecerahan</value></data>
+  <data name="Action_BrightnessUnavailable" xml:space="preserve"><value>Layar eksternal</value></data>
+  <data name="Action_Output" xml:space="preserve"><value>Output</value></data>
+  <data name="Action_Wifi" xml:space="preserve"><value>Wi-Fi</value></data>
+  <data name="Action_Bluetooth" xml:space="preserve"><value>Bluetooth</value></data>
+  <data name="Action_Mic" xml:space="preserve"><value>Mikrofon</value></data>
+  <data name="Action_MicOn" xml:space="preserve"><value>Aktif</value></data>
+  <data name="Action_MicMuted" xml:space="preserve"><value>Bisu</value></data>
+  <data name="Action_Awake" xml:space="preserve"><value>Tetap Nyala</value></data>
+  <data name="Action_Theme" xml:space="preserve"><value>Tema</value></data>
+  <data name="Action_Dark" xml:space="preserve"><value>Gelap</value></data>
+  <data name="Action_Light" xml:space="preserve"><value>Terang</value></data>
+  <data name="Action_PowerPlan" xml:space="preserve"><value>Daya</value></data>
+  <data name="Action_PlanSaver" xml:space="preserve"><value>Hemat</value></data>
+  <data name="Action_PlanBalanced" xml:space="preserve"><value>Seimbang</value></data>
+  <data name="Action_PlanPerf" xml:space="preserve"><value>Kencang</value></data>
+  <data name="Action_PlanCustom" xml:space="preserve"><value>Kustom</value></data>
+  <data name="Action_On" xml:space="preserve"><value>Aktif</value></data>
+  <data name="Action_Off" xml:space="preserve"><value>Mati</value></data>
+  <data name="Action_Busy" xml:space="preserve"><value>Tunggu…</value></data>
+  <data name="Action_Unavailable" xml:space="preserve"><value>T/A</value></data>
+  <data name="Action_Lock" xml:space="preserve"><value>Kunci</value></data>
+  <data name="Action_ScreenOff" xml:space="preserve"><value>Matikan Layar</value></data>
+  <data name="Action_Sleep" xml:space="preserve"><value>Tidur</value></data>
+  <data name="Action_Confirm" xml:space="preserve"><value>Yakin?</value></data>
+  <data name="Action_WinSettings" xml:space="preserve"><value>Setelan</value></data>
+  <data name="Sys_Overview" xml:space="preserve"><value>Ringkas</value></data>
+  <data name="Sys_Cpu" xml:space="preserve"><value>CPU</value></data>
+  <data name="Sys_Gpu" xml:space="preserve"><value>GPU</value></data>
+  <data name="Sys_MemDisk" xml:space="preserve"><value>RAM &amp; Disk</value></data>
+  <data name="Sys_Network" xml:space="preserve"><value>Jaringan</value></data>
+  <data name="Sys_Ram" xml:space="preserve"><value>Memori</value></data>
+  <data name="Sys_Disk" xml:space="preserve"><value>Penyimpanan</value></data>
+  <data name="Sys_Battery" xml:space="preserve"><value>Baterai</value></data>
+  <data name="Sys_Cores" xml:space="preserve"><value>{0}C / {1}T</value></data>
+  <data name="Sys_Uptime" xml:space="preserve"><value>Nyala {0}</value></data>
+  <data name="Sys_Processes" xml:space="preserve"><value>{0} proses · {1} thread</value></data>
+  <data name="Sys_Vram" xml:space="preserve"><value>VRAM</value></data>
+  <data name="Sys_Shared" xml:space="preserve"><value>Shared</value></data>
+  <data name="Sys_Driver" xml:space="preserve"><value>Driver</value></data>
+  <data name="Sys_Commit" xml:space="preserve"><value>Commit</value></data>
+  <data name="Sys_Cached" xml:space="preserve"><value>Cache</value></data>
+  <data name="Sys_Pools" xml:space="preserve"><value>Paged / Non-paged</value></data>
+  <data name="Sys_Read" xml:space="preserve"><value>Baca</value></data>
+  <data name="Sys_Write" xml:space="preserve"><value>Tulis</value></data>
+  <data name="Sys_Free" xml:space="preserve"><value>kosong</value></data>
+  <data name="Sys_Down" xml:space="preserve"><value>Unduh</value></data>
+  <data name="Sys_Up" xml:space="preserve"><value>Unggah</value></data>
+  <data name="Sys_NoGpu" xml:space="preserve"><value>GPU perangkat keras tidak terdeteksi</value></data>
+  <data name="Sys_NoNet" xml:space="preserve"><value>Tidak ada adaptor jaringan aktif</value></data>
+  <data name="Sys_Sampling" xml:space="preserve"><value>Mengambil telemetri perangkat keras…</value></data>
 </root>

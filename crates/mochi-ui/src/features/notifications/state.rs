@@ -1,6 +1,5 @@
-use chrono::NaiveDateTime;
-
-pub use mochi_winrt::mochi_notifications::port::{NotificationCenter, NotificationItem};
+use mochi_winrt::mochi_notifications::port::NewNotification;
+pub use mochi_winrt::mochi_notifications::port::NotificationCenter;
 use mochi_winrt::notifications::{
     NotificationAccess, NotificationEvent, clear_windows_notifications, remove_windows_notification,
 };
@@ -10,22 +9,9 @@ use crate::d2d::D2dFactories;
 use crate::state::NotchApp;
 
 impl NotchApp {
-    #[expect(clippy::too_many_arguments, reason = "records notification item")]
-    pub fn push_notification(
-        &mut self,
-        win_id: Option<u32>,
-        source: String,
-        glyph: String,
-        title: String,
-        body: String,
-        at: NaiveDateTime,
-        warning: bool,
-        unread: bool,
-    ) {
-        if !self
-            .notifications
-            .push(win_id, source, glyph, title, body, at, warning, unread)
-        {
+    pub fn push_notification(&mut self, item: NewNotification) {
+        let unread = item.unread;
+        if !self.notifications.push(item) {
             return;
         }
         if unread && !self.reduce_motion {
@@ -46,30 +32,30 @@ impl NotchApp {
             }
             NotificationEvent::Snapshot(list) => {
                 for sn in list.into_iter().rev() {
-                    self.push_notification(
-                        Some(sn.win_id),
-                        sn.app_name,
-                        Glyphs::BELL.to_string(),
-                        sn.title,
-                        sn.body,
-                        sn.timestamp,
-                        false,
-                        true,
-                    );
+                    self.push_notification(NewNotification {
+                        win_id: Some(sn.win_id),
+                        source: sn.app_name,
+                        glyph: Glyphs::BELL.to_string(),
+                        title: sn.title,
+                        body: sn.body,
+                        at: sn.timestamp,
+                        warning: false,
+                        unread: true,
+                    });
                 }
             }
             NotificationEvent::Added(sn) => {
                 let is_new = !self.notifications.is_seen(sn.win_id);
-                self.push_notification(
-                    Some(sn.win_id),
-                    sn.app_name.clone(),
-                    Glyphs::BELL.to_string(),
-                    sn.title.clone(),
-                    sn.body.clone(),
-                    sn.timestamp,
-                    false,
-                    true,
-                );
+                self.push_notification(NewNotification {
+                    win_id: Some(sn.win_id),
+                    source: sn.app_name.clone(),
+                    glyph: Glyphs::BELL.to_string(),
+                    title: sn.title.clone(),
+                    body: sn.body.clone(),
+                    at: sn.timestamp,
+                    warning: false,
+                    unread: true,
+                });
                 if is_new {
                     let headline = if sn.title.eq_ignore_ascii_case(&sn.app_name) {
                         sn.app_name

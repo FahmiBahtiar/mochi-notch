@@ -12,13 +12,13 @@ use mochi_winrt::native::{
 };
 use mochi_winrt::watchers::{detect_fullscreen, is_session_locked};
 
-use crate::state::{HoverTarget, NotchApp, NotchPage};
+use crate::state::{ActionSlider, HoverTarget, NotchApp, NotchPage};
 
 use super::click::{
     KeyboardFocusOp, apply_keyboard_focus, exit_keyboard_mode, handle_click, open_settings_detached,
 };
 use super::present::{
-    host_cursor_pos, is_mouse_button_down, render_and_present, sync_click_through,
+    hit_target_at, host_cursor_pos, is_mouse_button_down, render_and_present, sync_click_through,
     sync_drag_approach, update_hover_watch_timer, update_main_timer,
 };
 use super::services::{spawn_pray_search, spawn_weather_search};
@@ -71,6 +71,7 @@ pub(super) fn handle_wm_timer(
     };
     if app.session_locked && !is_session_locked() {
         app.session_locked = false;
+        app.sync_sysinfo_active();
         app.dirty = true;
     }
     let fs = if app.bench.is_some() {
@@ -85,6 +86,7 @@ pub(super) fn handle_wm_timer(
             app.set_expanded(false, Some(&host.factories));
             app.interrupt_hud();
         }
+        app.sync_sysinfo_active();
     }
     if !fs && app.is_visible() {
         keep_topmost(hwnd);
@@ -149,6 +151,15 @@ pub(super) fn handle_wm_mousemove(
     let scale = host.last_scale.max(0.5) as f32;
     let x = ((lparam.0 & 0xFFFF) as i16) as f32 / scale;
     let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / scale;
+    // Read the hit before borrowing `app` mutably: `hit_target_at` tries a
+    // shared borrow internally, which always fails under the mutable one and
+    // would report HoverTarget::None for every mouse move.
+    let map_usable = super::present::hits_current(&host);
+    let hover_target = if map_usable {
+        host.hits.hit_test(x, y)
+    } else {
+        HoverTarget::None
+    };
     let Ok(mut app) = host.app.try_borrow_mut() else {
         return LRESULT(0);
     };
@@ -162,51 +173,76 @@ pub(super) fn handle_wm_mousemove(
     {
         app.seek_fraction = f64::from(((x - pr.x) / pr.w.max(1.0)).clamp(0.0, 1.0));
         app.dirty = true;
-    } else {
-        let target = host.hits.hit_test(x, y);
-        let prev = app.hover;
-        app.hover = target;
-        if target != HoverTarget::None {
-            if app.expanded {
-                app.hover_deadline = None;
-                app.pending_expand = false;
-            } else if target == HoverTarget::Bubble {
-                if app.pending_expand {
-                    app.hover_deadline = None;
-                    app.pending_expand = false;
+    } else if let Some(slider) = app.action_slider_drag {
+        match slider {
+            ActionSlider::Volume => {
+                if let Some(vr) = host.hits.action_vol_rect {
+                    let frac = f64::from(((x - vr.x) / vr.w.max(1.0)).clamp(0.0, 1.0));
+                    app.set_action_volume_fraction(frac);
                 }
-            } else if prev == HoverTarget::None || prev == HoverTarget::Bubble {
-                app.pinned_until = None;
-                app.pending_expand = true;
-                app.hover_from = get_cursor_pos().unwrap_or((0, 0));
-                app.hover_deadline = Some(
-                    Instant::now()
-                        + Duration::from_millis(
-                            app.store.data.settings.hover_delay_ms.max(0) as u64
-                        ),
-                );
             }
-        } else if prev != HoverTarget::None {
-            app.peeking = false;
-            if app.expanded
-                && !app.seeking
-                && app.task_input.is_empty()
-                && !app.agent_prompt_focused
-                && app.agent_prompt_input.is_empty()
-            {
-                app.pending_expand = false;
-                app.hover_deadline = Some(Instant::now() + Duration::from_millis(350));
-            } else if !app.expanded {
-                app.hover_deadline = None;
+            ActionSlider::Brightness => {
+                if let Some(br) = host.hits.action_bright_rect {
+                    let frac = f64::from(((x - br.x) / br.w.max(1.0)).clamp(0.0, 1.0));
+                    app.set_action_brightness_fraction(frac);
+                }
             }
         }
-        if target != prev {
+    } else {
+        let prev = app.hover;
+        match crate::state::HoverTransition::from(
+            app.expanded,
+            prev,
+            hover_target,
+            false,
+            map_usable,
+        ) {
+            crate::state::HoverTransition::Hold => {}
+            crate::state::HoverTransition::EnterCollapsed => {
+                app.hover = hover_target;
+                if hover_target == HoverTarget::Bubble {
+                    if app.pending_expand {
+                        app.hover_deadline = None;
+                        app.pending_expand = false;
+                    }
+                } else {
+                    app.pinned_until = None;
+                    app.pending_expand = true;
+                    app.hover_from = get_cursor_pos().unwrap_or((0, 0));
+                    app.hover_deadline = Some(
+                        Instant::now()
+                            + Duration::from_millis(
+                                app.store.data.settings.hover_delay_ms.max(0) as u64
+                            ),
+                    );
+                }
+            }
+            crate::state::HoverTransition::HoverInside => {
+                app.hover = hover_target;
+                app.hover_deadline = None;
+                app.pending_expand = false;
+            }
+            crate::state::HoverTransition::LeaveExpanded => {
+                app.hover = HoverTarget::None;
+                app.peeking = false;
+                if !app.is_dragging_slider()
+                    && app.task_input.is_empty()
+                    && !app.agent_prompt_focused
+                    && app.agent_prompt_input.is_empty()
+                {
+                    app.pending_expand = false;
+                    app.hover_deadline = Some(Instant::now() + Duration::from_millis(350));
+                }
+            }
+        }
+        if app.hover != prev {
             app.dirty = true;
         }
     }
+    let continuous = app.needs_continuous_frames();
     let dirty = app.dirty;
     drop(app);
-    if dirty {
+    if dirty && !continuous {
         render_and_present(&mut host);
     }
     LRESULT(0)
@@ -223,7 +259,7 @@ pub(super) fn handle_wm_mouseleave(host_rc: &Rc<RefCell<WindowHost>>) -> LRESULT
     app.hover = HoverTarget::None;
     app.peeking = false;
     if app.expanded
-        && !app.seeking
+        && !app.is_dragging_slider()
         && app.task_input.is_empty()
         && !app.agent_prompt_focused
         && app.agent_prompt_input.is_empty()
@@ -247,7 +283,7 @@ pub(super) fn handle_wm_lbuttondown(host_rc: &Rc<RefCell<WindowHost>>, lparam: L
     let scale = host.last_scale.max(0.5) as f32;
     let x = ((lparam.0 & 0xFFFF) as i16) as f32 / scale;
     let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / scale;
-    let target = host.hits.hit_test(x, y);
+    let target = hit_target_at(&host, x, y);
     let Ok(mut app) = host.app.try_borrow_mut() else {
         return LRESULT(0);
     };
@@ -257,6 +293,18 @@ pub(super) fn handle_wm_lbuttondown(host_rc: &Rc<RefCell<WindowHost>>, lparam: L
     {
         app.seeking = true;
         app.seek_fraction = f64::from(((x - pr.x) / pr.w.max(1.0)).clamp(0.0, 1.0));
+    } else if target == HoverTarget::ActionVolumeSlider
+        && let Some(vr) = host.hits.action_vol_rect
+    {
+        app.action_slider_drag = Some(ActionSlider::Volume);
+        let frac = f64::from(((x - vr.x) / vr.w.max(1.0)).clamp(0.0, 1.0));
+        app.set_action_volume_fraction(frac);
+    } else if target == HoverTarget::ActionBrightnessSlider
+        && let Some(br) = host.hits.action_bright_rect
+    {
+        app.action_slider_drag = Some(ActionSlider::Brightness);
+        let frac = f64::from(((x - br.x) / br.w.max(1.0)).clamp(0.0, 1.0));
+        app.set_action_brightness_fraction(frac);
     }
     app.dirty = true;
     drop(app);
@@ -276,8 +324,24 @@ pub(super) fn handle_wm_lbuttonup(
         let scale = host.last_scale.max(0.5) as f32;
         let x = ((lparam.0 & 0xFFFF) as i16) as f32 / scale;
         let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / scale;
-        let target = host.hits.hit_test(x, y);
-        let was_seeking = host.app.try_borrow().is_ok_and(|a| a.seeking);
+        let mut target = hit_target_at(&host, x, y);
+        if target != HoverTarget::SettingsBtn
+            && host
+                .app
+                .try_borrow()
+                .is_ok_and(|a| a.pressed == HoverTarget::SettingsBtn)
+            && host.hits.items.iter().any(|(r, t)| {
+                *t == HoverTarget::SettingsBtn
+                    && crate::d2d::RectF::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0)
+                        .contains(x, y)
+            })
+        {
+            target = HoverTarget::SettingsBtn;
+        }
+        let (was_seeking, was_action_slider) = host
+            .app
+            .try_borrow()
+            .map_or((false, None), |a| (a.seeking, a.action_slider_drag));
         let res = if was_seeking {
             if let Ok(mut app) = host.app.try_borrow_mut() {
                 app.seeking = false;
@@ -286,6 +350,27 @@ pub(super) fn handle_wm_lbuttonup(
                     && let Some(ref svc) = app.media_service
                 {
                     svc.seek(m.duration_secs * frac);
+                }
+                app.pressed = HoverTarget::None;
+                app.dirty = true;
+            }
+            (KeyboardFocusOp::None, None)
+        } else if let Some(slider) = was_action_slider {
+            if let Ok(mut app) = host.app.try_borrow_mut() {
+                app.action_slider_drag = None;
+                match slider {
+                    ActionSlider::Volume => {
+                        if let Some(vr) = host.hits.action_vol_rect {
+                            let frac = f64::from(((x - vr.x) / vr.w.max(1.0)).clamp(0.0, 1.0));
+                            app.set_action_volume_fraction(frac);
+                        }
+                    }
+                    ActionSlider::Brightness => {
+                        if let Some(br) = host.hits.action_bright_rect {
+                            let frac = f64::from(((x - br.x) / br.w.max(1.0)).clamp(0.0, 1.0));
+                            app.set_action_brightness_fraction(frac);
+                        }
+                    }
                 }
                 app.pressed = HoverTarget::None;
                 app.dirty = true;
@@ -313,8 +398,7 @@ pub(super) fn handle_wm_mousewheel(host_rc: &Rc<RefCell<WindowHost>>, wparam: WP
         return LRESULT(0);
     };
     let cy = app.cursor_dip.1;
-    let eh = app.height.target;
-    if app.expanded && (cy <= 40.0 || cy >= eh - 38.0) {
+    if app.expanded && cy <= 42.0 {
         let step = if delta > 0.0 { -1 } else { 1 };
         app.step_page(step, Some(&host.factories));
         drop(app);

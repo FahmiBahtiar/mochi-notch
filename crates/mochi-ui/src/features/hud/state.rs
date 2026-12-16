@@ -9,7 +9,7 @@ use mochi_winrt::native::Chime;
 use mochi_winrt::paths::{Glyphs, HudKind, HudMessage};
 use mochi_winrt::watchers::windows_wants_quiet;
 
-use crate::d2d::{D2dFactories, FontKind};
+use crate::d2d::{D2dFactories, FontKind, TextStyle};
 use crate::state::{HUD_PADDING, HoverTarget, NotchApp};
 
 #[derive(Debug, Clone, Default)]
@@ -135,16 +135,16 @@ impl NotchApp {
         ) && msg.tag.as_deref() != Some("win-notif");
         if should_record {
             let body = msg.value.clone().unwrap_or_default();
-            self.push_notification(
-                None,
-                "Mochi".to_string(),
-                msg.glyph.clone(),
-                msg.text.clone(),
+            self.push_notification(mochi_winrt::mochi_notifications::port::NewNotification {
+                win_id: None,
+                source: "Mochi".to_string(),
+                glyph: msg.glyph.clone(),
+                title: msg.text.clone(),
                 body,
-                Local::now().naive_local(),
-                msg.warning,
-                true,
-            );
+                at: Local::now().naive_local(),
+                warning: msg.warning,
+                unread: true,
+            });
         }
         if self.last_idle_secs >= 60.0 {
             let text = match &msg.value {
@@ -202,8 +202,12 @@ impl NotchApp {
         let mut w = if show_companion { 26.4 } else { 15.0 };
         let text_w = if let Some(f) = factories {
             f64::from(
-                f.measure_text(&msg.text, FontKind::Ui, 13.0, true, false, 320.0, false)
-                    .0,
+                f.measure_text(
+                    &msg.text,
+                    320.0,
+                    TextStyle::measure(FontKind::Ui, 13.0).semibold(),
+                )
+                .0,
             )
             .min(320.0)
         } else {
@@ -216,7 +220,7 @@ impl NotchApp {
         if let Some(ref val) = msg.value {
             let vw = if let Some(f) = factories {
                 f64::from(
-                    f.measure_text(val, FontKind::Ui, 12.0, false, true, 200.0, false)
+                    f.measure_text(val, 200.0, TextStyle::measure(FontKind::Ui, 12.0).tabular())
                         .0,
                 )
                 .max(22.0)
@@ -289,6 +293,7 @@ impl NotchApp {
             AudioEvent::Hud(m) => self.show_hud(m, factories),
             AudioEvent::MicMuteChanged(muted) => {
                 self.mic_muted = muted;
+                self.quick_actions.mic_muted = muted;
                 let s = self.lang.strings();
                 let mut m = HudMessage::new(
                     if muted {
@@ -323,6 +328,23 @@ impl NotchApp {
                     self.show_hud(m, factories);
                 }
                 self.update_targets(factories);
+            }
+            AudioEvent::RenderVolumeChanged { volume, muted } => {
+                if self.action_slider_drag != Some(crate::state::ActionSlider::Volume) {
+                    self.quick_actions.master_volume = volume;
+                }
+                self.quick_actions.master_muted = muted;
+                self.dirty = true;
+            }
+            AudioEvent::RenderDevicesChanged {
+                active_name,
+                active_headphones,
+                devices,
+            } => {
+                self.quick_actions.active_output_name = active_name;
+                self.quick_actions.active_output_headphones = active_headphones;
+                self.quick_actions.audio_outputs = devices;
+                self.dirty = true;
             }
         }
     }

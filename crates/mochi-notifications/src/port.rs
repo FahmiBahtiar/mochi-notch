@@ -19,6 +19,18 @@ pub struct NotificationItem {
     pub warning: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct NewNotification {
+    pub win_id: Option<u32>,
+    pub source: String,
+    pub glyph: String,
+    pub title: String,
+    pub body: String,
+    pub at: NaiveDateTime,
+    pub warning: bool,
+    pub unread: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct NotificationCenter {
     pub items: Vec<NotificationItem>,
@@ -35,19 +47,8 @@ impl NotificationCenter {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "notification item fields")]
-    pub fn push(
-        &mut self,
-        win_id: Option<u32>,
-        source: String,
-        glyph: String,
-        title: String,
-        body: String,
-        at: NaiveDateTime,
-        warning: bool,
-        unread: bool,
-    ) -> bool {
-        if let Some(wid) = win_id
+    pub fn push(&mut self, item: NewNotification) -> bool {
+        if let Some(wid) = item.win_id
             && !self.seen_win_ids.insert(wid)
         {
             return false;
@@ -57,14 +58,14 @@ impl NotificationCenter {
             0,
             NotificationItem {
                 id: self.next_id,
-                win_id,
-                source,
-                glyph,
-                title,
-                body,
-                at,
-                unread,
-                warning,
+                win_id: item.win_id,
+                source: item.source,
+                glyph: item.glyph,
+                title: item.title,
+                body: item.body,
+                at: item.at,
+                unread: item.unread,
+                warning: item.warning,
             },
         );
         self.items.truncate(50);
@@ -123,26 +124,26 @@ mod tests {
             .unwrap()
             .and_hms_opt(12, 0, 0)
             .unwrap();
-        assert!(nc.push(
-            Some(7),
-            "App".into(),
-            "B".into(),
-            "Hi".into(),
-            "Body".into(),
-            dt,
-            false,
-            true
-        ));
-        assert!(!nc.push(
-            Some(7),
-            "App".into(),
-            "B".into(),
-            "Hi".into(),
-            "Body".into(),
-            dt,
-            false,
-            true
-        ));
+        assert!(nc.push(NewNotification {
+            win_id: Some(7),
+            source: "App".into(),
+            glyph: "B".into(),
+            title: "Hi".into(),
+            body: "Body".into(),
+            at: dt,
+            warning: false,
+            unread: true,
+        }));
+        assert!(!nc.push(NewNotification {
+            win_id: Some(7),
+            source: "App".into(),
+            glyph: "B".into(),
+            title: "Hi".into(),
+            body: "Body".into(),
+            at: dt,
+            warning: false,
+            unread: true,
+        }));
         assert_eq!(nc.unread_count(), 1);
         nc.mark_all_read();
         assert_eq!(nc.unread_count(), 0);

@@ -1,5 +1,6 @@
 mod actions;
 mod async_ops;
+mod header;
 mod render;
 mod sections;
 mod widgets;
@@ -17,14 +18,15 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    GWLP_USERDATA, GetClientRect, GetSystemMetrics, GetWindowLongPtrW, HICON, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, LoadCursorW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_PAINT, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+    BringWindowToTop, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetSystemMetrics,
+    GetWindowLongPtrW, HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IsIconic, IsWindow, LoadCursorW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETICON, WM_SIZE, WNDCLASSEXW,
+    WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
 };
 use windows_core::PCWSTR;
 
@@ -155,6 +157,40 @@ unsafe fn clone_settings_rc(ptr: *const RefCell<SettingsState>) -> Rc<RefCell<Se
     }
 }
 
+fn bring_settings_to_front(hwnd: HWND) {
+    // SAFETY: `hwnd` is a valid Settings window handle owned by this UI thread.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
 pub fn open_settings_window(
     app: Rc<RefCell<NotchApp>>,
     factories: Rc<D2dFactories>,
@@ -162,12 +198,12 @@ pub fn open_settings_window(
     on_changed: Rc<dyn Fn()>,
 ) {
     if let Some(existing) = SETTINGS_HWND.with(|c| *c.borrow()) {
-        // SAFETY: Restoring and focusing existing settings window.
-        unsafe {
-            let _ = ShowWindow(existing, SW_RESTORE);
-            let _ = SetForegroundWindow(existing);
+        // SAFETY: Checking whether cached HWND is still a live window.
+        if unsafe { IsWindow(Some(existing)) }.as_bool() {
+            bring_settings_to_front(existing);
+            return;
         }
-        return;
+        SETTINGS_HWND.with(|c| *c.borrow_mut() = None);
     }
 
     let class_name = to_wide("MochiSettingsWindow");
@@ -202,8 +238,8 @@ pub fn open_settings_window(
     };
     // SAFETY: Querying primary screen dimensions for centering.
     let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    let w = ((780.0 * init_scale).round() as i32).min((sw - 40).max(400));
-    let h = ((760.0 * init_scale).round() as i32).min((sh - 40).max(400));
+    let w = ((940.0 * init_scale).round() as i32).min((sw - 40).max(400));
+    let h = ((780.0 * init_scale).round() as i32).min((sh - 40).max(400));
     let x = (sw - w) / 2;
     let y = (sh - h) / 2;
 
@@ -305,9 +341,8 @@ pub fn open_settings_window(
                 Some(LPARAM(icon_small.0 as isize)),
             );
         }
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
     }
+    bring_settings_to_front(hwnd);
 }
 
 // SAFETY: Standard Win32 window procedure for SettingsWindow.
@@ -411,6 +446,11 @@ unsafe extern "system" fn settings_wnd_proc(
             let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
             if let Ok(mut st) = state_rc.try_borrow_mut() {
                 st.scroll_y = (st.scroll_y - delta * 48.0).clamp(0.0, st.max_scroll);
+                st.active_section = st
+                    .section_ys
+                    .iter()
+                    .rposition(|&sy| st.scroll_y + 24.0 >= sy)
+                    .unwrap_or(0);
             }
             // SAFETY: Requesting repaint.
             unsafe {
@@ -732,6 +772,7 @@ unsafe extern "system" fn settings_wnd_proc(
             mochi_winrt::native::trim_working_set();
             LRESULT(0)
         }
+        // SAFETY: Forwarding unhandled window messages to the default Win32 window procedure.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }

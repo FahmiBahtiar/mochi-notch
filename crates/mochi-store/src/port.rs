@@ -51,7 +51,7 @@ pub struct SettingsData {
     pub hover_delay_ms: i32,
     #[serde(default)]
     pub calm_motion: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub use_artwork_accent: bool,
     #[serde(default)]
     pub monitor: Option<String>,
@@ -147,6 +147,8 @@ pub struct SettingsData {
     pub companion_sleep_minutes: i32,
     #[serde(default = "default_true")]
     pub away_summary_enabled: bool,
+    #[serde(default = "default_1000")]
+    pub sysinfo_poll_ms: i32,
 }
 
 impl Default for SettingsData {
@@ -157,7 +159,7 @@ impl Default for SettingsData {
             hide_from_capture: true,
             hover_delay_ms: 140,
             calm_motion: false,
-            use_artwork_accent: true,
+            use_artwork_accent: false,
             monitor: None,
             hotkey_enabled: true,
             jump_hotkey_enabled: false,
@@ -205,6 +207,7 @@ impl Default for SettingsData {
             companion_idle_minutes: 2,
             companion_sleep_minutes: 10,
             away_summary_enabled: true,
+            sysinfo_poll_ms: 1000,
         }
     }
 }
@@ -383,6 +386,9 @@ fn default_140() -> i32 {
 fn default_250() -> i32 {
     250
 }
+fn default_1000() -> i32 {
+    1000
+}
 fn default_2000() -> i32 {
     2000
 }
@@ -414,6 +420,7 @@ fn normalize_store_data(data: &mut StoreData) {
     s.companion_idle_minutes = s.companion_idle_minutes.clamp(1, 30);
     s.companion_sleep_minutes = s.companion_sleep_minutes.clamp(2, 120);
     s.pray_pre_alert_minutes = s.pray_pre_alert_minutes.clamp(0, 60);
+    s.sysinfo_poll_ms = s.sysinfo_poll_ms.clamp(500, 5000);
 
     let w = &mut data.water;
     w.goal_ml = w.goal_ml.clamp(500, 5000);

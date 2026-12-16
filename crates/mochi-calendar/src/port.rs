@@ -236,6 +236,18 @@ pub fn parse_calendar_event(item: &Value) -> Option<CalendarEvent> {
     })
 }
 
+/// Computes the RFC 7636 S256 PKCE code challenge for a verifier string.
+///
+/// # Examples
+///
+/// ```
+/// use mochi_calendar::port::pkce_challenge;
+///
+/// assert_eq!(
+///     pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+///     "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+/// );
+/// ```
 pub fn pkce_challenge(verifier: &str) -> String {
     // .NET Encoding.ASCII.GetBytes maps each UTF-16 code unit > 0x7F to b'?' (0x3F).
     let ascii_bytes: Vec<u8> = verifier
@@ -298,6 +310,7 @@ pub fn email_from_id_token(id_token: Option<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn pkce_matches_rfc7636() {
@@ -305,5 +318,84 @@ mod tests {
             pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
+    }
+
+    #[test]
+    fn parses_calendar_events_and_filters_cancelled_or_declined() {
+        let cancelled = json!({
+            "status": "cancelled",
+            "start": { "dateTime": "2026-11-24T10:00:00Z" },
+            "end": { "dateTime": "2026-11-24T11:00:00Z" }
+        });
+        assert!(parse_calendar_event(&cancelled).is_none());
+
+        let declined = json!({
+            "summary": "Sync",
+            "attendees": [{ "self": true, "responseStatus": "declined" }],
+            "start": { "dateTime": "2026-11-24T10:00:00Z" },
+            "end": { "dateTime": "2026-11-24T11:00:00Z" }
+        });
+        assert!(parse_calendar_event(&declined).is_none());
+
+        let all_day = json!({
+            "id": "ev-all-day",
+            "start": { "date": "2026-11-24" },
+            "end": { "date": "2026-11-25" }
+        });
+        let parsed_all_day = parse_calendar_event(&all_day).expect("all-day event");
+        assert_eq!(parsed_all_day.title, UNTITLED);
+        assert!(parsed_all_day.all_day);
+        assert_eq!(
+            parsed_all_day.start,
+            NaiveDate::from_ymd_opt(2026, 11, 24)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+        );
+
+        let with_safelink = json!({
+            "iCalUID": "uid-1",
+            "summary": "  Design Review  ",
+            "location": "https://eur01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fmeet.google.com%2Fabc-defg-hij&data=1",
+            "start": { "dateTime": "2026-11-24T10:00:00+07:00" },
+            "end": { "dateTime": "2026-11-24T11:00:00+07:00" }
+        });
+        let ev = parse_calendar_event(&with_safelink).expect("safelink event");
+        assert_eq!(ev.title, "Design Review");
+        assert_eq!(
+            ev.meeting_url.as_deref(),
+            Some("https://meet.google.com/abc-defg-hij")
+        );
+
+        let untrusted_link = json!({
+            "id": "ev-untrusted",
+            "summary": "Coffee",
+            "description": "http://meet.google.com/insecure https://evil.example.com/phish",
+            "start": { "dateTime": "2026-11-24T10:00:00+07:00" },
+            "end": { "dateTime": "2026-11-24T11:00:00+07:00" }
+        });
+        let ev_untrusted = parse_calendar_event(&untrusted_link).expect("untrusted link event");
+        assert!(ev_untrusted.meeting_url.is_none());
+    }
+
+    #[test]
+    fn parses_oauth_redirect_scopes_and_id_token_email() {
+        assert!(parse_o_auth_redirect("/other?code=1").is_none());
+        let params = parse_o_auth_redirect("/?code=abc%20123&state=s+1&empty").expect("root query");
+        assert_eq!(params.get("code").map(String::as_str), Some("abc 123"));
+        assert_eq!(params.get("state").map(String::as_str), Some("s 1"));
+        assert_eq!(params.get("empty").map(String::as_str), Some(""));
+
+        assert!(has_o_auth_scopes("openid email cal", &["email", "cal"]));
+        assert!(!has_o_auth_scopes("openid email", &["email", "cal"]));
+
+        let payload = URL_SAFE_NO_PAD.encode(br#"{"email":"pilot@mochi.dev"}"#);
+        let jwt = format!("hdr.{payload}.sig");
+        assert_eq!(
+            email_from_id_token(Some(&jwt)).as_deref(),
+            Some("pilot@mochi.dev")
+        );
+        assert!(email_from_id_token(Some("not-a-jwt")).is_none());
+        assert!(email_from_id_token(None).is_none());
     }
 }

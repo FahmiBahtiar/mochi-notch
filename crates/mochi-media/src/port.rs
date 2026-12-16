@@ -12,6 +12,19 @@ pub struct SessionCandidate {
     pub is_untitled: bool,
 }
 
+/// Picks the highest-priority media session index from candidate states.
+///
+/// # Examples
+///
+/// ```
+/// use mochi_media::port::{SessionCandidate, pick_media_session};
+///
+/// let idx = pick_media_session(&[
+///     SessionCandidate { is_playing: false, is_shown: true, is_system_current: false, is_untitled: false },
+///     SessionCandidate { is_playing: true, is_shown: false, is_system_current: true, is_untitled: false },
+/// ]);
+/// assert_eq!(idx, Some(1));
+/// ```
 pub fn pick_media_session(sessions: &[SessionCandidate]) -> Option<usize> {
     if sessions.is_empty() {
         return None;
@@ -98,9 +111,9 @@ pub struct RgbColor {
 
 impl RgbColor {
     pub const DEFAULT_ACCENT: Self = Self {
-        r: 0x8A,
-        g: 0xB4,
-        b: 0xFF,
+        r: 0xE5,
+        g: 0xA9,
+        b: 0x3C,
     };
 }
 
@@ -203,6 +216,7 @@ mod tests {
 
     #[test]
     fn pick_prefers_shown_playing() {
+        assert!(pick_media_session(&[]).is_none());
         let res = pick_media_session(&[
             SessionCandidate {
                 is_playing: true,
@@ -218,5 +232,55 @@ mod tests {
             },
         ]);
         assert_eq!(res, Some(0));
+
+        let titled_over_untitled = pick_media_session(&[
+            SessionCandidate {
+                is_playing: true,
+                is_shown: true,
+                is_system_current: true,
+                is_untitled: true,
+            },
+            SessionCandidate {
+                is_playing: false,
+                is_shown: false,
+                is_system_current: false,
+                is_untitled: false,
+            },
+        ]);
+        assert_eq!(titled_over_untitled, Some(1));
+    }
+
+    #[test]
+    fn player_choice_tracks_selection_removal_and_open_sessions() {
+        let mut choice = PlayerChoice::default();
+        choice.choose("spotify");
+        assert_eq!(choice.chosen.as_deref(), Some("spotify"));
+
+        assert!(!choice.seen("spotify", false));
+        assert!(!choice.seen("vlc", false));
+        // Starting playback on another player clears previous choice and un-removes it.
+        choice.remove("vlc");
+        assert!(choice.is_removed("vlc"));
+        assert!(choice.seen("vlc", true));
+        assert!(!choice.is_removed("vlc"));
+        assert!(choice.chosen.is_none());
+
+        choice.choose("vlc");
+        let open: HashSet<String> = ["spotify".to_string()].into_iter().collect();
+        choice.keep(&open);
+        assert!(choice.chosen.is_none());
+    }
+
+    #[test]
+    fn extract_accent_color_handles_empty_gray_and_saturated_pixels() {
+        assert_eq!(extract_accent_color(&[]), RgbColor::DEFAULT_ACCENT);
+        // Neutral gray falls back to default accent.
+        let gray = [128u8, 128, 128, 255, 128, 128, 128, 255];
+        assert_eq!(extract_accent_color(&gray), RgbColor::DEFAULT_ACCENT);
+
+        // Vivid blue BGRA pixel produces a bright blue-ish accent.
+        let blue = [240u8, 80, 20, 255];
+        let accent = extract_accent_color(&blue);
+        assert!(accent.b > accent.r);
     }
 }

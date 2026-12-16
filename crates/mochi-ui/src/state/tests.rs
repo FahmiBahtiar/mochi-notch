@@ -7,6 +7,22 @@ use mochi_winrt::clipboard::ClipboardPayload;
 use mochi_winrt::lyrics::Lyrics;
 use mochi_winrt::media::MediaState;
 use mochi_winrt::notifications::NotificationEvent;
+use mochi_winrt::paths::{HudKind, HudMessage};
+
+fn make_media(title: &str, is_playing: bool, position_secs: f64) -> MediaState {
+    MediaState {
+        title: title.to_string(),
+        artist: "Artist".to_string(),
+        source_app: String::new(),
+        is_playing,
+        position_secs,
+        duration_secs: 60.0,
+        position_updated_at: Instant::now(),
+        playback_rate: 1.0,
+        thumbnail_bytes: None,
+        thumbnail_id: 0,
+    }
+}
 
 #[test]
 fn spring_and_bench_transitions_converge() {
@@ -20,11 +36,125 @@ fn spring_and_bench_transitions_converge() {
     assert!(app.bench_next_step_at.is_some());
     app.show_page("media", 300, None);
     for _ in 0..200 {
-        app.step_animations(0.01, None);
+        app.step_animations(0.01);
     }
     assert!(app.expanded);
     assert!((app.width.value - EXPANDED_WIDE.0).abs() < 1.0);
     assert!((app.height.value - EXPANDED_WIDE.1).abs() < 1.0);
+}
+
+#[test]
+fn expanded_panel_survives_stale_hit_map_during_expand_animation() {
+    let mut app = NotchApp::new(None, None, None, None);
+    app.snap_all_springs();
+    app.animating = false;
+
+    // The notch click path expands without pinning.
+    app.set_expanded(true, None);
+    assert!(app.expanded);
+    assert!(app.animating, "test setup: expand spring must be in flight");
+    app.hover = HoverTarget::Notch;
+
+    // During the spring `hits_current` refuses the map, so both mouse-move
+    // paths see HoverTarget::None and arm the 350 ms collapse deadline.
+    app.hover = HoverTarget::None;
+    if !app.is_dragging_slider()
+        && app.task_input.is_empty()
+        && !app.agent_prompt_focused
+        && app.agent_prompt_input.is_empty()
+    {
+        app.pending_expand = false;
+        app.hover_deadline = Some(Instant::now() + Duration::from_millis(350));
+    }
+
+    std::thread::sleep(Duration::from_millis(400));
+    app.poll_periodic(None);
+    assert!(
+        app.expanded,
+        "panel collapsed while its hit map was merely stale during expansion"
+    );
+}
+
+#[test]
+fn expanded_panel_closes_after_cursor_leaves_during_animation() {
+    let mut app = NotchApp::new(None, None, None, None);
+    app.snap_all_springs();
+    app.animating = false;
+
+    app.set_expanded(true, None);
+    assert!(app.animating, "test setup: expand spring must be in flight");
+
+    // Cursor leaves while the spring is still running: a real leave arms the
+    // 350 ms collapse deadline, exactly like the mouse-move/mouse-leave paths.
+    // A far-outside client position is what those paths record via cursor_dip.
+    app.cursor_dip = (10_000.0, 10_000.0);
+    if !app.is_dragging_slider()
+        && app.task_input.is_empty()
+        && !app.agent_prompt_focused
+        && app.agent_prompt_input.is_empty()
+    {
+        app.pending_expand = false;
+        app.hover_deadline = Some(Instant::now() + Duration::from_millis(350));
+    }
+
+    // Spring settles; from here the cursor is known to be outside.
+    for _ in 0..600 {
+        let _ = app.step_animations(1.0 / 60.0);
+        if !app.animating {
+            break;
+        }
+    }
+    assert!(!app.animating, "test setup: spring must settle");
+
+    assert!(
+        app.cursor_dip_is_outside_expanded(),
+        "setup: far-outside cursor_dip should read as outside the panel"
+    );
+    assert!(
+        app.hover_deadline.is_some(),
+        "setup: collapse deadline was dropped before poll_periodic"
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    app.poll_periodic(None);
+    assert!(
+        !app.expanded,
+        "panel stayed open after the cursor left and the spring settled"
+    );
+}
+
+#[test]
+fn hover_transition_distinguishes_stale_map_miss_from_real_leave() {
+    use super::HoverTransition;
+
+    // Real leave against a usable map: arm the collapse.
+    assert_eq!(
+        HoverTransition::from(true, HoverTarget::Tab(1), HoverTarget::None, false, true),
+        HoverTransition::LeaveExpanded
+    );
+    // Same None while the map is stale (spring in flight): unknown, hold.
+    assert_eq!(
+        HoverTransition::from(true, HoverTarget::Tab(1), HoverTarget::None, false, false),
+        HoverTransition::Hold
+    );
+    // No previous hover: nothing to leave, stale or not.
+    assert_eq!(
+        HoverTransition::from(true, HoverTarget::None, HoverTarget::None, false, true),
+        HoverTransition::Hold
+    );
+    // Entry while collapsed needs a usable map.
+    assert_eq!(
+        HoverTransition::from(false, HoverTarget::None, HoverTarget::Notch, true, true),
+        HoverTransition::EnterCollapsed
+    );
+    assert_eq!(
+        HoverTransition::from(false, HoverTarget::None, HoverTarget::Notch, true, false),
+        HoverTransition::Hold
+    );
+    // Moving between targets while expanded needs no deadline work.
+    assert_eq!(
+        HoverTransition::from(true, HoverTarget::Tab(1), HoverTarget::Tab(2), false, true),
+        HoverTransition::HoverInside
+    );
 }
 
 #[test]
@@ -89,7 +219,7 @@ fn idle_clock_companion_and_paused_focus_sleep_continuous_frames() {
     app.animating = false;
     // Settle initial perch blink until continuous frames sleep
     for _ in 0..120 {
-        app.step_animations(0.033, None);
+        app.step_animations(0.033);
         if !app.needs_continuous_frames() {
             break;
         }
@@ -105,7 +235,7 @@ fn idle_clock_companion_and_paused_focus_sleep_continuous_frames() {
     app.focus.pause();
     app.show_page("focus", 300, None);
     for _ in 0..200 {
-        app.step_animations(0.033, None);
+        app.step_animations(0.033);
         if !app.needs_continuous_frames() {
             break;
         }
@@ -117,18 +247,7 @@ fn idle_clock_companion_and_paused_focus_sleep_continuous_frames() {
 fn compact_media_width_adapts_to_lyric_length() {
     let mut app = NotchApp::new(None, None, None, None);
     let lrc = "[00:00.00]Hi\n[00:10.00]This is a much longer lyric line that should widen the compact notch";
-    let media = MediaState {
-        title: "Song".to_string(),
-        artist: "Artist".to_string(),
-        source_app: String::new(),
-        is_playing: false,
-        position_secs: 1.0,
-        duration_secs: 60.0,
-        position_updated_at: Instant::now(),
-        playback_rate: 1.0,
-        thumbnail_bytes: None,
-        thumbnail_id: 0,
-    };
+    let media = make_media("Song", false, 1.0);
     app.apply_media_snapshot(Some(media.clone()), None, None);
     app.set_lyrics(Lyrics::parse(lrc), None);
     let short_w = app.width.target;
@@ -147,21 +266,10 @@ fn compact_media_width_adapts_to_lyric_length() {
 #[test]
 fn smooth_equalizer_animates_and_settles_on_pause() {
     let mut app = NotchApp::new(None, None, None, None);
-    let mut media = MediaState {
-        title: "Song".to_string(),
-        artist: "Artist".to_string(),
-        source_app: String::new(),
-        is_playing: true,
-        position_secs: 1.0,
-        duration_secs: 60.0,
-        position_updated_at: Instant::now(),
-        playback_rate: 1.0,
-        thumbnail_bytes: None,
-        thumbnail_id: 0,
-    };
+    let mut media = make_media("Song", true, 1.0);
     app.apply_media_snapshot(Some(media.clone()), None, None);
     for _ in 0..30 {
-        app.step_animations(0.01, None);
+        app.step_animations(0.01);
     }
     assert!(app.equalizer_bars.iter().any(|&b| b > 0.25));
 
@@ -169,7 +277,7 @@ fn smooth_equalizer_animates_and_settles_on_pause() {
     app.apply_media_snapshot(Some(media), None, None);
     assert!(app.needs_continuous_frames());
     for _ in 0..120 {
-        app.step_animations(0.01, None);
+        app.step_animations(0.01);
     }
     assert!(app.equalizer_bars.iter().all(|&b| (b - 0.18).abs() < 0.01));
     assert!(!app.needs_continuous_frames());
@@ -248,7 +356,7 @@ fn drag_approach_enter_leave_and_drop_lifecycle() {
     assert!(app.shelf_flash_t > 0.9);
     assert_eq!(app.shelf_flash_count, 1);
     for _ in 0..120 {
-        app.step_animations(0.01, None);
+        app.step_animations(0.01);
     }
     assert!((app.drop_burst_t - 1.0).abs() < 0.01);
     assert!(app.shelf_flash_t < 0.01);
@@ -412,7 +520,7 @@ fn frame_pacing_tiers_and_bubble_dedup_prevent_idle_wakeups() {
     app.animating = false;
     app.dirty = false;
     for _ in 0..120 {
-        app.step_animations(0.033, None);
+        app.step_animations(0.033);
         if app.frame_pacing() == FramePacing::Idle {
             break;
         }
@@ -430,7 +538,7 @@ fn frame_pacing_tiers_and_bubble_dedup_prevent_idle_wakeups() {
     app.snap_all_springs();
     app.animating = false;
     for _ in 0..120 {
-        app.step_animations(0.033, None);
+        app.step_animations(0.033);
         if app.frame_pacing() == FramePacing::Ambient {
             break;
         }
@@ -491,7 +599,7 @@ fn focus_dirties_once_per_second_and_weather_uses_slow_ambient_pacing() {
     app.snap_all_springs();
     app.animating = false;
     for _ in 0..120 {
-        app.step_animations(0.033, None);
+        app.step_animations(0.033);
         if app.frame_pacing() == FramePacing::Ambient && app.ambient_interval_ms() == 84 {
             break;
         }
@@ -506,4 +614,139 @@ fn focus_dirties_once_per_second_and_weather_uses_slow_ambient_pacing() {
     app.snap_all_springs();
     app.animating = false;
     assert_eq!(app.ambient_interval_ms(), 42);
+}
+
+#[test]
+fn v5_layout_and_theme_invariants() {
+    assert_eq!(EXPANDED_WIDTH, 560.0);
+    assert_eq!(EXPANDED_RADIUS, 28.0);
+    assert_eq!(COMPACT_RADIUS, 15.0);
+    assert!(!mochi_winrt::paths::SettingsData::default().use_artwork_accent);
+
+    let mut app = NotchApp::new(None, None, None, None);
+    app.set_expanded(true, None);
+    app.sync_tab_dock_targets(None);
+    for i in 0..TAB_COUNT {
+        assert!(
+            app.tab_slot_w[i].target > 0.0,
+            "tab {i} should be visible in unified flight bar"
+        );
+    }
+}
+
+#[test]
+fn hud_queue_prioritizes_important_and_resumes_after_interrupt() {
+    let mut q = HudQueue::default();
+    let mut imp = HudMessage::new("bell", "Important");
+    imp.important = true;
+    imp.tag = Some("imp".to_string());
+
+    // Hidden notch queues important HUD instead of showing immediately.
+    assert!(q.offer(imp.clone(), false).is_none());
+    assert!(q.current.is_none());
+    let resumed = q.resume().expect("queued important HUD resumes");
+    assert_eq!(resumed.text, "Important");
+
+    // Non-important HUD preempts important HUD temporarily, then important resumes on finish.
+    let mut transient = HudMessage::new("vol", "Volume");
+    transient.kind = HudKind::Volume;
+    let shown = q.offer(transient, true).expect("transient shown");
+    assert_eq!(shown.text, "Volume");
+    let next = q.finish().expect("important HUD restored");
+    assert_eq!(next.text, "Important");
+
+    // Interrupting saves important HUD and resumes later.
+    q.interrupt();
+    assert!(q.current.is_none());
+    assert_eq!(q.resume().expect("resumed").text, "Important");
+}
+
+#[test]
+fn tasks_toggle_remove_and_undo_restore_order() {
+    let mut app = NotchApp::new(None, None, None, None);
+    app.add_task("First");
+    app.add_task("Second");
+    assert_eq!(app.store.data.tasks[0].text, "First");
+    assert_eq!(app.store.data.tasks[1].text, "Second");
+
+    // Completing moves task to the done section at the end.
+    app.toggle_task(0);
+    assert_eq!(app.store.data.tasks[0].text, "Second");
+    assert!(app.store.data.tasks[1].done);
+
+    // Removing creates an undo toast and apply_undo restores it at the original index.
+    app.remove_task(0);
+    assert_eq!(app.store.data.tasks.len(), 1);
+    assert!(app.undo.is_some());
+    app.apply_undo();
+    assert_eq!(app.store.data.tasks.len(), 2);
+    assert_eq!(app.store.data.tasks[0].text, "Second");
+    assert!(app.undo.is_none());
+}
+
+#[test]
+fn water_drink_undo_and_prayer_mute_update_state() {
+    let mut app = NotchApp::new(None, None, None, None);
+    app.store.data.water.goal_ml = 500;
+    app.store.data.water.cup_ml = 250;
+    app.water_drink(None);
+    assert_eq!(app.water_today_ml(), 250);
+    app.water_drink(None);
+    assert_eq!(app.water_today_ml(), 500);
+    assert!(app.hud_active);
+    app.water_undo(None);
+    assert_eq!(app.water_today_ml(), 250);
+
+    app.recompute_prayer_schedule();
+    let first_name = app.pray_schedule.as_ref().unwrap().prayers[0].name.clone();
+    assert!(!app.is_prayer_muted(&first_name));
+    app.toggle_pray_mute(0);
+    assert!(app.is_prayer_muted(&first_name));
+    app.toggle_pray_mute(0);
+    assert!(!app.is_prayer_muted(&first_name));
+
+    app.store.data.settings.weather_latitude = Some(-6.2);
+    app.store.data.settings.weather_longitude = Some(106.8);
+    app.store.data.settings.weather_place = Some("Jakarta".to_string());
+    let (lat, lon, place) = app.pray_coords_and_place();
+    assert_eq!((lat, lon, place.as_str()), (-6.2, 106.8, "Jakarta"));
+}
+
+#[test]
+fn action_power_confirm_and_system_history_update() {
+    use mochi_winrt::mochi_system::actions::PowerConfirmAction;
+    use mochi_winrt::mochi_system::telemetry::SystemSnapshot;
+
+    let mut app = NotchApp::new(None, None, None, None);
+    assert!(!app.trigger_power_confirm(PowerConfirmAction::Sleep));
+    assert!(app.trigger_power_confirm(PowerConfirmAction::Sleep));
+    assert!(!app.trigger_power_confirm(PowerConfirmAction::DisplayOff));
+
+    app.set_action_volume_fraction(0.75);
+    assert!((app.quick_actions.master_volume - 0.75).abs() < 0.001);
+    app.set_action_brightness_fraction(0.42);
+    assert_eq!(app.quick_actions.brightness, Some(42));
+
+    let mut snap = SystemSnapshot::default();
+    snap.cpu.usage_pct = 37.5;
+    app.apply_system_snapshot(snap);
+    assert_eq!(app.system_history.cpu_pct.back().copied(), Some(37.5));
+}
+
+#[test]
+fn activity_handler_enforces_limits_and_disabled_setting() {
+    let mut app = NotchApp::new(None, None, None, None);
+    let missing = app.handle_activity(r#"{"op":"set","id":"unknown"}"#, None);
+    assert!(missing.starts_with("error:"));
+
+    for i in 0..8 {
+        let req = format!(r#"{{"op":"set","id":"job-{i}","title":"Job {i}"}}"#);
+        assert_eq!(app.handle_activity(&req, None), "ok");
+    }
+    let ninth = app.handle_activity(r#"{"op":"set","id":"job-8","title":"Job 8"}"#, None);
+    assert!(ninth.starts_with("full:"));
+
+    app.store.data.settings.activities_enabled = false;
+    let off = app.handle_activity(r#"{"op":"set","id":"job-0","title":"Job 0"}"#, None);
+    assert!(off.starts_with("off:"));
 }

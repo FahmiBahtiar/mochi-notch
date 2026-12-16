@@ -16,6 +16,7 @@ members = [
     "crates/mochi-shelf",
     "crates/mochi-spring",
     "crates/mochi-store",
+    "crates/mochi-system",
     "crates/mochi-tasks",
     "crates/mochi-updates",
     "crates/mochi-water",

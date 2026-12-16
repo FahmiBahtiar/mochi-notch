@@ -2,22 +2,19 @@ use windows::Win32::Graphics::Direct2D::ID2D1Geometry;
 use windows_core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::d2d::{D2dFactories, D2dSurface, FontKind, HAlign, VAlign};
+use crate::d2d::{FontKind, HAlign, TextStyle, VAlign};
 use crate::features::widgets::render::draw_icon_view;
 use crate::state::{BUBBLE_GAP, BUBBLE_HEIGHT, BUBBLE_WIDTH, EAR, NotchApp};
 use crate::theme::{
-    CLAUDE_ORANGE, COPILOT_BLUE, Color, NOTCH_BLACK, TEXT_PRIMARY, TEXT_SECONDARY, TRACK,
-    WARNING_BRUSH,
+    GLASS_PANEL_BOTTOM, GLASS_PANEL_TOP, GLASS_RIM, SIGNAL_AMBER, SURFACE_HI, TEXT_PRIMARY,
+    TEXT_SECONDARY, WARNING_BRUSH,
 };
 
-use super::{HitMap, RectF};
+use super::{RectF, RenderCtx};
 
-#[expect(clippy::too_many_arguments, reason = "renders side bubble pill")]
 pub(super) fn draw_bubble(
     app: &NotchApp,
-    factories: &D2dFactories,
-    surf: &mut D2dSurface,
-    hits: &mut HitMap,
+    ctx: &mut RenderCtx<'_>,
     cx: f32,
     width: f64,
     compact_opacity: f32,
@@ -37,24 +34,41 @@ pub(super) fn draw_bubble(
     let bw = BUBBLE_WIDTH as f32;
     let bh = BUBBLE_HEIGHT as f32;
     if bubble_shown > 0.7 && compact_opacity > 0.7 {
-        hits.bubble_rect = Some(RectF {
+        ctx.hits.bubble_rect = Some(RectF {
             x: bx - EAR as f32,
             y: 0.0,
             w: bw + 2.0 * EAR as f32,
             h: bh,
         });
     }
-    surf.push_layer(bx - 30.0, 0.0, bw + 60.0, bh + 40.0, bubble_op, None, None);
+    ctx.surf.push_layer(
+        RectF::new(bx - 30.0, 0.0, bw + 60.0, bh + 40.0),
+        bubble_op,
+        None,
+        None,
+    );
     if !no_shadow {
-        surf.draw_soft_shadow(bx, 0.0, bw, bh, 20.0, 4.0, 0.4);
+        ctx.surf
+            .draw_soft_shadow(RectF::new(bx, 0.0, bw, bh), 20.0, 4.0, 0.5);
     }
     if let Some(bgeom) =
-        factories.build_notch_geometry(BUBBLE_WIDTH, BUBBLE_HEIGHT, BUBBLE_HEIGHT / 2.0)
+        ctx.factories
+            .build_notch_geometry(BUBBLE_WIDTH, BUBBLE_HEIGHT, BUBBLE_HEIGHT / 2.0)
         && let Ok(g) = bgeom.cast::<ID2D1Geometry>()
     {
-        surf.set_transform(Matrix3x2::translation(bx - EAR as f32, 0.0));
-        surf.fill_geometry(&g, NOTCH_BLACK);
-        surf.set_transform(Matrix3x2::identity());
+        ctx.surf
+            .set_transform(Matrix3x2::translation(bx - EAR as f32, 0.0));
+        ctx.surf
+            .fill_geometry_gradient(&g, GLASS_PANEL_TOP, GLASS_PANEL_BOTTOM, 0.0, bh);
+        ctx.surf.set_transform(Matrix3x2::identity());
+        ctx.surf.draw_notch_contour(
+            &g,
+            RectF::new(bx - EAR as f32, 0.0, bw, bh),
+            EAR as f32,
+            GLASS_RIM,
+            1.0,
+        );
+        // Specular omitted on the sculpted silhouette (see render/mod.rs).
     }
     let content_op = if bitem.dim { 0.55 } else { 1.0 };
     let fg = if bitem.warning {
@@ -69,124 +83,96 @@ pub(super) fn draw_bubble(
         && bitem.activity_id.is_some()
         && !bitem.warning
         && !bitem.dim;
-    let live_col = match bitem.glyph.as_str() {
-        "mark:copilot" => COPILOT_BLUE,
-        "mark:claude" => CLAUDE_ORANGE,
-        _ => app.accent,
-    };
-    if live_running {
-        surf.fill_radial_glow(
-            bx + 16.0,
-            16.0,
-            18.0,
-            14.0,
-            live_col.with_alpha(0.28),
-            Color::argb(0, 0, 0, 0),
-        );
-    }
+    let live_col = SIGNAL_AMBER;
     draw_icon_view(
-        factories,
-        surf,
+        ctx.factories,
+        ctx.surf,
         &bitem.glyph,
         None,
-        bx + 9.5,
-        5.0 + (22.0 - 13.0) / 2.0,
+        (bx + 9.5, 5.0 + (22.0 - 13.0) / 2.0),
         13.0,
         fg,
     );
     let rx = bx + bw - 5.0 - 22.0;
     let ry = 5.0;
     if let Some(prog) = bitem.progress {
-        surf.draw_ellipse(
+        ctx.surf.draw_ellipse(
             rx + 11.0,
             ry + 11.0,
             10.0,
             10.0,
-            TRACK.with_alpha(content_op),
+            SURFACE_HI.with_alpha(content_op),
             2.0,
         );
-        if let Some(arc) = factories.build_arc_geometry(prog, 22.0, 2.0)
+        if let Some(arc) = ctx.factories.build_arc_geometry(prog, 22.0, 2.0)
             && let Ok(ag) = arc.cast::<ID2D1Geometry>()
         {
-            surf.set_transform(Matrix3x2::translation(rx, ry));
-            surf.draw_geometry(&ag, fg, 2.0, Some(&factories.round_stroke));
-            surf.set_transform(Matrix3x2::identity());
+            ctx.surf.set_transform(Matrix3x2::translation(rx, ry));
+            ctx.surf.draw_geometry(
+                &ag,
+                SIGNAL_AMBER.with_alpha(content_op),
+                2.0,
+                Some(&ctx.factories.round_stroke),
+            );
+            ctx.surf.set_transform(Matrix3x2::identity());
         }
     }
     if let Some(ref badge) = bitem.badge {
-        surf.draw_text(
-            factories,
+        draw_icon_view(
+            ctx.factories,
+            ctx.surf,
             badge,
-            rx,
-            ry,
-            22.0,
-            22.0,
-            FontKind::Icon,
-            10.0,
-            false,
+            None,
+            (rx + 5.0, ry + 5.0),
+            12.0,
             fg,
-            HAlign::Center,
-            VAlign::Center,
-            false,
-            false,
-            false,
-            false,
         );
     } else if let Some(ref lbl) = bitem.label {
         let fsz = if lbl.len() > 2 { 8.0 } else { 10.0 };
-        surf.draw_text(
-            factories,
+        ctx.surf.draw_text(
+            ctx.factories,
             lbl,
-            rx,
-            ry,
-            22.0,
-            22.0,
-            FontKind::Ui,
-            fsz,
-            true,
-            fg,
-            HAlign::Center,
-            VAlign::Center,
-            true,
-            false,
-            false,
-            false,
+            RectF::square(rx, ry, 22.0),
+            TextStyle::new(FontKind::Num, fsz, fg)
+                .semibold()
+                .align(HAlign::Center, VAlign::Center)
+                .tabular(),
         );
     } else if live_running {
-        surf.draw_ellipse(
+        ctx.surf.draw_ellipse(
             rx + 11.0,
             ry + 11.0,
             9.5,
             9.5,
-            TRACK.with_alpha(content_op),
+            SURFACE_HI.with_alpha(content_op),
             1.8,
         );
-        if let Some(arc) = factories.build_arc_geometry(0.34, 22.0, 2.0)
+        if let Some(arc) = ctx.factories.build_arc_geometry(0.34, 22.0, 2.0)
             && let Ok(ag) = arc.cast::<ID2D1Geometry>()
         {
             let deg = (app.agent_pulse_phase.to_degrees() % 360.0) as f32;
-            surf.set_transform(
+            ctx.surf.set_transform(
                 Matrix3x2::rotation_around(deg, Vector2::new(11.0, 11.0))
                     * Matrix3x2::translation(rx, ry),
             );
-            surf.draw_geometry(
+            ctx.surf.draw_geometry(
                 &ag,
                 live_col.with_alpha(content_op),
                 2.0,
-                Some(&factories.round_stroke),
+                Some(&ctx.factories.round_stroke),
             );
-            surf.set_transform(Matrix3x2::identity());
+            ctx.surf.set_transform(Matrix3x2::identity());
         }
         let pulse = 0.65 + 0.35 * (app.agent_pulse_phase as f32 * 1.4).sin();
-        surf.fill_ellipse(
+        ctx.surf.fill_ellipse(
             rx + 11.0,
             ry + 11.0,
-            2.6,
-            2.6,
+            2.4,
+            2.4,
             live_col.with_alpha(pulse * content_op),
         );
     } else if bitem.progress.is_none() {
-        surf.fill_ellipse(
+        ctx.surf.fill_ellipse(
             rx + 11.0,
             ry + 11.0,
             2.5,
@@ -194,5 +180,5 @@ pub(super) fn draw_bubble(
             TEXT_SECONDARY.with_alpha(content_op),
         );
     }
-    surf.pop_layer();
+    ctx.surf.pop_layer();
 }

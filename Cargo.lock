@@ -734,6 +734,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mochi-system"
+version = "0.1.5"
+
+[[package]]
 name = "mochi-tasks"
 version = "0.1.5"
 dependencies = [
@@ -797,6 +801,7 @@ dependencies = [
  "mochi-shelf",
  "mochi-spring",
  "mochi-store",
+ "mochi-system",
  "mochi-tasks",
  "mochi-updates",
  "mochi-water",
