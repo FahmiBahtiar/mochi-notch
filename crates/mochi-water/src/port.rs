@@ -50,4 +50,46 @@ mod tests {
         assert_eq!(r3.today_ml, 250);
         assert!(!r3.goal_reached_now);
     }
+
+    #[test]
+    fn add_water_clamps_negative_totals_at_zero() {
+        // Arrange
+        let mut water = WaterData {
+            goal_ml: 500,
+            cup_ml: 250,
+            ..WaterData::default()
+        };
+
+        // Act: undoing more than was drunk must not go negative.
+        let outcome = add_water(&mut water, "2026-11-25", -1000, "2026-11-25T12:00:00");
+
+        // Assert
+        assert_eq!(outcome.today_ml, 0);
+        assert_eq!(today_ml(&water, "2026-11-25"), 0);
+        assert!(!outcome.goal_reached_now);
+    }
+
+    #[test]
+    fn add_water_only_updates_last_drink_for_positive_amounts_and_isolates_days() {
+        // Arrange
+        let mut water = WaterData {
+            goal_ml: 500,
+            cup_ml: 250,
+            ..WaterData::default()
+        };
+
+        // Act & Assert: each day key is independent; last_drink only on +ml.
+        add_water(&mut water, "2026-11-25", 250, "2026-11-25T10:00:00");
+        let day2 = add_water(&mut water, "2026-11-26", -50, "2026-11-26T09:00:00");
+        assert_eq!(day2.today_ml, 0);
+        assert_eq!(today_ml(&water, "2026-11-25"), 250);
+        assert_eq!(water.last_drink.as_deref(), Some("2026-11-25T10:00:00"));
+
+        let zero_goal = WaterData {
+            goal_ml: 0,
+            cup_ml: 250,
+            ..WaterData::default()
+        };
+        assert_eq!(today_ml(&zero_goal, "2026-11-25"), 0);
+    }
 }

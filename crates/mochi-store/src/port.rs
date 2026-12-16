@@ -454,4 +454,80 @@ mod tests {
         assert_eq!(data.clipboard.len(), 1);
         assert_eq!(data.clipboard[0].text, "hi");
     }
+
+    #[test]
+    fn normalizes_schema_version_and_regional_language_tags() {
+        // Arrange & Act
+        let data =
+            parse_and_normalize_store(r#"{"SchemaVersion":0,"Settings":{"Language":"id-ID"}}"#)
+                .unwrap();
+
+        // Assert
+        assert_eq!(data.schema_version, 1);
+        assert_eq!(data.settings.language.as_deref(), Some("id"));
+    }
+
+    #[test]
+    fn clamps_every_numeric_setting_to_its_documented_bounds() {
+        // Arrange: every numeric knob pushed past both ends across two payloads.
+        let high = parse_and_normalize_store(
+            r#"{"Settings":{"FocusMinutes":9999,"ShortBreakMinutes":999,"LongBreakMinutes":999,"SessionsPerCycle":99,"FocusGoalMinutes":99999,"CompanionIdleMinutes":99,"CompanionSleepMinutes":9999,"PrayPreAlertMinutes":999,"SysinfoPollMs":99999,"CalendarReminderMinutes":99},"Water":{"GoalMl":99999,"CupMl":99999,"ReminderMinutes":99999}}"#,
+        )
+        .unwrap();
+        let low = parse_and_normalize_store(
+            r#"{"Settings":{"FocusMinutes":0,"ShortBreakMinutes":0,"LongBreakMinutes":0,"SessionsPerCycle":0,"FocusGoalMinutes":0,"CompanionIdleMinutes":0,"CompanionSleepMinutes":0,"PrayPreAlertMinutes":-5,"SysinfoPollMs":1},"Water":{"GoalMl":0,"CupMl":0,"ReminderMinutes":0}}"#,
+        )
+        .unwrap();
+
+        // Assert (upper bounds)
+        assert_eq!(high.settings.focus_minutes, 120);
+        assert_eq!(high.settings.short_break_minutes, 30);
+        assert_eq!(high.settings.long_break_minutes, 60);
+        assert_eq!(high.settings.sessions_per_cycle, 8);
+        assert_eq!(high.settings.focus_goal_minutes, 600);
+        assert_eq!(high.settings.companion_idle_minutes, 30);
+        assert_eq!(high.settings.companion_sleep_minutes, 120);
+        assert_eq!(high.settings.pray_pre_alert_minutes, 60);
+        assert_eq!(high.settings.sysinfo_poll_ms, 5000);
+        assert_eq!(high.settings.calendar_reminder_minutes, 30);
+        assert_eq!(high.water.goal_ml, 5000);
+        assert_eq!(high.water.cup_ml, 1000);
+        assert_eq!(high.water.reminder_minutes, 240);
+
+        // Assert (lower bounds)
+        assert_eq!(low.settings.focus_minutes, 5);
+        assert_eq!(low.settings.short_break_minutes, 1);
+        assert_eq!(low.settings.long_break_minutes, 5);
+        assert_eq!(low.settings.sessions_per_cycle, 2);
+        assert_eq!(low.settings.focus_goal_minutes, 15);
+        assert_eq!(low.settings.companion_idle_minutes, 1);
+        assert_eq!(low.settings.companion_sleep_minutes, 2);
+        assert_eq!(low.settings.pray_pre_alert_minutes, 0);
+        assert_eq!(low.settings.sysinfo_poll_ms, 500);
+        assert_eq!(low.water.goal_ml, 500);
+        assert_eq!(low.water.cup_ml, 50);
+        assert_eq!(low.water.reminder_minutes, 15);
+    }
+
+    #[test]
+    fn drops_empty_entries_from_shelf_task_deletes_and_clipboard() {
+        // Arrange & Act
+        let data = parse_and_normalize_store(
+            r#"{"Shelf":["C:\\a.txt","  ",""],"TaskDeletes":["t1","","t2"],"Clipboard":[{"Text":"  ","At":"2026-11-24T10:00:00"},{"Text":"keep","At":"2026-11-24T10:00:00"}]}"#,
+        )
+        .unwrap();
+
+        // Assert
+        assert_eq!(data.shelf.len(), 1);
+        assert_eq!(data.task_deletes, vec!["t1".to_string(), "t2".to_string()]);
+        assert_eq!(data.clipboard.len(), 1);
+        assert_eq!(data.clipboard[0].text, "keep");
+    }
+
+    #[test]
+    fn invalid_json_is_an_error_not_a_panic() {
+        // Arrange & Act & Assert
+        assert!(parse_and_normalize_store("{not json").is_err());
+        assert!(parse_and_normalize_store("").is_err());
+    }
 }

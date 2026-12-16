@@ -61,4 +61,34 @@ mod tests {
             vec![r"C:\Docs\B.txt".to_string()]
         );
     }
+
+    #[test]
+    fn display_name_falls_back_to_path_without_file_name() {
+        // Arrange & Act & Assert: root/empty paths keep the path itself.
+        assert_eq!(shelf_display_name(""), "");
+        assert_eq!(shelf_display_name(r"C:\"), r"C:\");
+        assert_eq!(shelf_display_name("file.txt"), "file.txt");
+    }
+
+    #[test]
+    fn image_extension_rejects_missing_and_non_ascii_extensions() {
+        // Arrange & Act & Assert
+        assert!(!is_image_extension(r"C:\docs\noext"));
+        assert!(!is_image_extension(r"C:\pics\photo.ṕng"));
+        assert!(is_image_extension(r"C:\pics\photo.Jpeg"));
+        assert!(is_image_extension("photo.WEBP"));
+    }
+
+    #[test]
+    fn dedup_returns_empty_for_empty_incoming_and_copies_new_paths() {
+        // Arrange
+        let existing = vec![r"C:\a.txt".to_string()];
+
+        // Act & Assert
+        assert!(dedup_shelf_paths(&existing, &[]).is_empty());
+        assert_eq!(
+            dedup_shelf_paths(&[], &[r"C:\b.txt".to_string()]),
+            vec![r"C:\b.txt".to_string()]
+        );
+    }
 }
