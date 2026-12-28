@@ -40,166 +40,87 @@ impl Color {
     }
 }
 
-// Dark theme palette
-pub const TEXT_PRIMARY: Color = Color::argb(0xFF, 0xFF, 0xFF, 0xFF);
-pub const TEXT_SECONDARY: Color = Color::argb(0x99, 0xFF, 0xFF, 0xFF);
-pub const TEXT_HINT: Color = Color::argb(0xFF, 0x8C, 0x8C, 0x8C);
-pub const TEXT_PLACEHOLDER: Color = Color::argb(0x80, 0xFF, 0xFF, 0xFF);
-pub const PILL_FOREGROUND: Color = Color::argb(0xCC, 0xFF, 0xFF, 0xFF);
-pub const LYRIC_DIM: Color = Color::argb(0x80, 0xFF, 0xFF, 0xFF);
-pub const SELECTION_HIGHLIGHT: Color = Color::argb(0x66, 0xFF, 0xFF, 0xFF);
+// Monochrome Graphite + Warm Alabaster + Single Aviation Amber (#E5A93C)
 
-pub const NOTCH_BLACK: Color = Color::argb(0xFF, 0x00, 0x00, 0x00);
-pub const WINDOW_BG: Color = Color::argb(0xFF, 0x0E, 0x0E, 0x0E);
-pub const CARD_BG: Color = Color::argb(0xFF, 0x16, 0x16, 0x16);
-pub const MENU_BG: Color = Color::argb(0xFF, 0x23, 0x23, 0x23);
-pub const SURFACE: Color = Color::argb(0x1F, 0xFF, 0xFF, 0xFF);
-pub const SUBTLE_FILL: Color = Color::argb(0x14, 0xFF, 0xFF, 0xFF);
-pub const SELECTED_FILL: Color = Color::argb(0x26, 0xFF, 0xFF, 0xFF);
-pub const DIVIDER: Color = Color::argb(0x1F, 0xFF, 0xFF, 0xFF);
-pub const TRACK: Color = Color::argb(0x33, 0xFF, 0xFF, 0xFF);
+/// The notch body fill, plus the settings window backdrop.
+///
+/// Physical camera housings read as pure black, so this is pushed as close to
+/// black as the layered-window alpha path allows: it must stay opaque enough to
+/// hide the desktop behind the notch, but anything lighter makes the notch's
+/// silhouette visible against the bezel instead of blending into it.
+pub const BEZEL_BLACK: Color = Color::rgb(0x00, 0x00, 0x00);
+pub const GROUND: Color = BEZEL_BLACK;
+pub const BOARD_BG: Color = BEZEL_BLACK;
 
-pub const HOVER_FILL: Color = Color::argb(0x1F, 0xFF, 0xFF, 0xFF);
-pub const PRESSED_FILL: Color = Color::argb(0x33, 0xFF, 0xFF, 0xFF);
-pub const PILL_FILL: Color = Color::argb(0x1A, 0xFF, 0xFF, 0xFF);
-pub const PILL_FILL_PRESSED: Color = Color::argb(0x3D, 0xFF, 0xFF, 0xFF);
-pub const PILL_HOVER_OVERLAY: Color = Color::argb(0x11, 0xFF, 0xFF, 0xFF);
-pub const INVERSE_HOVER_OVERLAY: Color = Color::argb(0x1A, 0x00, 0x00, 0x00);
-pub const INVERSE_FILL: Color = Color::argb(0xFF, 0xFF, 0xFF, 0xFF);
-pub const INVERSE_FILL_PRESSED: Color = Color::argb(0xFF, 0xC8, 0xC8, 0xC8);
-pub const INVERSE_TEXT: Color = Color::argb(0xFF, 0x00, 0x00, 0x00);
-pub const OVERLAY_BUTTON_FILL: Color = Color::argb(0xCC, 0x33, 0x33, 0x33);
-pub const OUTLINE: Color = Color::argb(0x33, 0xFF, 0xFF, 0xFF);
-pub const OUTLINE_STRONG: Color = Color::argb(0xB3, 0xFF, 0xFF, 0xFF);
-pub const DROP_FILL: Color = Color::argb(0x0F, 0xFF, 0xFF, 0xFF);
+/// Card and panel bases that sit on top of GROUND.
+///
+/// The panels keep a faint graphite lift so their edge stays readable against a
+/// now pure-black notch; with both at black the panels would dissolve into it.
+pub const PANEL_BASE: Color = Color::rgb(0x0A, 0x0B, 0x0D);
+pub const SURFACE_STEP: Color = Color::rgb(0x1B, 0x1D, 0x22);
+pub const SURFACE_HI: Color = Color::rgb(0x24, 0x27, 0x2E);
+pub const RECESSED_BG: Color = Color::rgb(0x0D, 0x0E, 0x11);
 
-pub const CAMERA_BRUSH: Color = Color::argb(0xFF, 0x34, 0xC7, 0x59);
-pub const MICROPHONE_BRUSH: Color = Color::argb(0xFF, 0xFF, 0x9F, 0x0A);
-pub const WARNING_BRUSH: Color = Color::argb(0xFF, 0xFF, 0x6B, 0x6B);
-pub const WATER_BRUSH: Color = Color::argb(0xFF, 0x5A, 0xB8, 0xFF);
-pub const WATER_PAST_BRUSH: Color = Color::argb(0x59, 0x5A, 0xB8, 0xFF);
-pub const FOCUS_PAST_BRUSH: Color = Color::argb(0x59, 0xFF, 0xFF, 0xFF);
-pub const WATER_SUBTLE_FILL: Color = Color::argb(0x1A, 0x5A, 0xB8, 0xFF);
+pub const SIGNAL_AMBER: Color = Color::rgb(0xE5, 0xA9, 0x3C);
+pub const SIGNAL_SOFT: Color = Color::argb(0x24, 0xE5, 0xA9, 0x3C);
+pub const SIGNAL_INK: Color = Color::rgb(0x14, 0x11, 0x0A);
 
-pub const DEFAULT_ACCENT: Color = Color::rgb(0x8A, 0xB4, 0xFF);
-pub const MONOCHROME_ACCENT: Color = Color::rgb(0xE0, 0xE0, 0xE0);
+pub const HAIRLINE: Color = Color::argb(0x14, 0xF2, 0xF0, 0xEB);
+pub const EDGE_STROKE: Color = Color::argb(0x1C, 0xF2, 0xF0, 0xEB);
 
-pub const PURE_EYE_WHITE: Color = Color::rgb(0xF8, 0xF8, 0xFA);
-pub const PURE_EYE_AMBER: Color = Color::rgb(0xFF, 0xBE, 0x4B);
-pub const PURE_EYE_CORAL: Color = Color::rgb(0xF5, 0x70, 0x6C);
+pub const TEXT_PRIMARY: Color = Color::rgb(0xF2, 0xF0, 0xEB);
+pub const TEXT_SECONDARY: Color = Color::rgb(0xB4, 0xB6, 0xBC);
+pub const TEXT_HINT: Color = Color::rgb(0x78, 0x7B, 0x84);
+pub const TEXT_PLACEHOLDER: Color = Color::argb(0x80, 0xB4, 0xB6, 0xBC);
+pub const PILL_FOREGROUND: Color = TEXT_PRIMARY;
+pub const LYRIC_DIM: Color = TEXT_HINT;
 
-pub const CLAUDE_ORANGE: Color = Color::rgb(0xD9, 0x77, 0x57);
-pub const COPILOT_BLUE: Color = Color::rgb(0x6E, 0x9E, 0xFF);
+pub const WINDOW_BG: Color = BOARD_BG;
 
-pub fn weather_runs(icon: &str) -> Vec<(usize, usize, usize)> {
-    let rows: [&str; 9] = match icon {
-        "Clear" => [
-            "....#.....",
-            ".#.....#..",
-            "...###....",
-            "..#####...",
-            "#.#####.#.",
-            "..#####...",
-            "...###....",
-            ".#.....#..",
-            "....#.....",
-        ],
-        "ClearNight" => [
-            "...####...",
-            "..###.....",
-            ".###......",
-            ".###......",
-            ".###......",
-            ".###......",
-            "..###.....",
-            "...####...",
-            "..........",
-        ],
-        "PartlyCloudy" => [
-            "......#..#",
-            ".......##.",
-            "...###.##.",
-            "..#####...",
-            ".#######..",
-            "#########.",
-            "#########.",
-            ".#######..",
-            "..........",
-        ],
-        "Fog" => [
-            "..........",
-            "########..",
-            "..........",
-            "..########",
-            "..........",
-            "########..",
-            "..........",
-            "..########",
-            "..........",
-        ],
-        "Rain" => [
-            "...###....",
-            "..#####...",
-            ".#######..",
-            "#########.",
-            ".#######..",
-            "..........",
-            ".#..#..#..",
-            "#..#..#...",
-            "..........",
-        ],
-        "Storm" => [
-            "...###....",
-            "..#####...",
-            ".#######..",
-            "#########.",
-            ".###.###..",
-            "....#.....",
-            "...###....",
-            "....#.....",
-            "...#......",
-        ],
-        "Snow" => [
-            "...###....",
-            "..#####...",
-            ".#######..",
-            "#########.",
-            ".#######..",
-            "..........",
-            ".#...#...#",
-            "...#...#..",
-            ".#...#....",
-        ],
-        _ => [
-            "..........",
-            "...###....",
-            "..#####...",
-            ".#######..",
-            "#########.",
-            "#########.",
-            "#########.",
-            ".#######..",
-            "..........",
-        ],
-    };
-    let mut runs = Vec::new();
-    for (r, line) in rows.iter().enumerate() {
-        let bytes = line.as_bytes();
-        let mut x = 0;
-        while x < bytes.len() {
-            if bytes[x] != b'#' {
-                x += 1;
-                continue;
-            }
-            let start = x;
-            while x < bytes.len() && bytes[x] == b'#' {
-                x += 1;
-            }
-            runs.push((r, start, x - start));
-        }
-    }
-    runs
-}
+pub const HOVER_FILL: Color = SURFACE_HI;
+pub const PRESSED_FILL: Color = Color::rgb(0x2D, 0x31, 0x3A);
+pub const PILL_FILL: Color = SURFACE_STEP;
+pub const PILL_FILL_PRESSED: Color = SURFACE_HI;
+pub const PILL_HOVER_OVERLAY: Color = Color::argb(0x14, 0xF2, 0xF0, 0xEB);
+pub const INVERSE_HOVER_OVERLAY: Color = Color::argb(0x1A, 0x14, 0x11, 0x0A);
+pub const INVERSE_FILL: Color = SIGNAL_AMBER;
+pub const INVERSE_FILL_PRESSED: Color = Color::rgb(0xCC, 0x94, 0x30);
+pub const INVERSE_TEXT: Color = SIGNAL_INK;
+pub const OVERLAY_BUTTON_FILL: Color = Color::argb(0xE6, 0x1B, 0x1D, 0x22);
+
+pub const CAMERA_BRUSH: Color = TEXT_PRIMARY;
+pub const MICROPHONE_BRUSH: Color = SIGNAL_AMBER;
+pub const WARNING_BRUSH: Color = SIGNAL_AMBER;
+
+// Liquid Glass material (Direct2D translation of the iOS 26 material):
+// a real backdrop blur is unavailable on the `WS_EX_LAYERED` surface, so the
+// translucency is faked with a vertical gradient tint strong enough to stay
+// readable over any wallpaper, a specular band along the top edge, a bright
+// rim stroke, and a faint cool cast. `GLASS_BODY_*` replaces the pure-black
+// `GROUND` fill for the notch shell and its sibling panels; `GLASS_PILL_*`
+// does the same for raised controls (tab dock, header capsules). The amber
+// accent stays SIGNAL_AMBER — glass tints modulate it, never replace it.
+pub const GLASS_BODY_TOP: Color = Color::argb(0xF0, 0x2E, 0x33, 0x3C);
+pub const GLASS_BODY_BOTTOM: Color = Color::argb(0xE6, 0x0A, 0x0B, 0x0D);
+pub const GLASS_PANEL_TOP: Color = Color::argb(0xED, 0x30, 0x34, 0x3E);
+pub const GLASS_PANEL_BOTTOM: Color = Color::argb(0xE0, 0x0C, 0x0D, 0x11);
+pub const GLASS_PILL_TOP: Color = Color::argb(0xD9, 0x3A, 0x3F, 0x48);
+pub const GLASS_PILL_BOTTOM: Color = Color::argb(0xCC, 0x1B, 0x1D, 0x22);
+pub const GLASS_PILL_HI_TOP: Color = Color::argb(0xE6, 0x46, 0x4B, 0x55);
+pub const GLASS_PILL_HI_BOTTOM: Color = Color::argb(0xD9, 0x24, 0x27, 0x2E);
+/// Specular highlight swept across the top edge of a glass surface.
+pub const GLASS_SPECULAR: Color = Color::argb(0x59, 0xFF, 0xFF, 0xFF);
+/// Bright refractive rim tracing the glass silhouette.
+pub const GLASS_RIM: Color = Color::argb(0x40, 0xF2, 0xF0, 0xEB);
+/// Amber-tinted glass used for prominent/active controls.
+pub const GLASS_TINT_TOP: Color = Color::argb(0xE6, 0x59, 0x44, 0x1C);
+pub const GLASS_TINT_BOTTOM: Color = Color::argb(0xD9, 0x14, 0x11, 0x0A);
+
+pub const DEFAULT_ACCENT: Color = SIGNAL_AMBER;
+pub const MONOCHROME_ACCENT: Color = SIGNAL_AMBER;
+
+pub const PURE_EYE_WHITE: Color = TEXT_PRIMARY;
+pub const PURE_EYE_AMBER: Color = SIGNAL_AMBER;
 
 #[derive(Debug, Clone)]
 pub struct DecodedFrame {

@@ -1,14 +1,19 @@
 use chrono::Local;
 
-use mochi_winrt::mochi_prayer::port::{PrayerMethod, format_hm};
+use mochi_winrt::mochi_prayer::port::{PrayerMethod, format_countdown, format_hm};
 
-use crate::d2d::{D2dFactories, D2dSurface, FontKind, HAlign, VAlign};
-use crate::features::widgets::place_picker::{PlacePickerTargets, draw_place_picker};
-use crate::render::{HitMap, RectF};
+use crate::d2d::{FontKind, HAlign, TextStyle, VAlign};
+use crate::features::widgets::place_picker::{
+    PlacePickerState, PlacePickerTargets, draw_place_picker,
+};
+use crate::render::{RectF, RenderCtx};
 use crate::state::{HoverTarget, NotchApp};
-use crate::theme::{Color, HOVER_FILL, TEXT_PRIMARY, TEXT_SECONDARY};
+use crate::theme::{
+    HAIRLINE, HOVER_FILL, SIGNAL_AMBER, SIGNAL_SOFT, SURFACE_HI, SURFACE_STEP, TEXT_HINT,
+    TEXT_PRIMARY, TEXT_SECONDARY,
+};
 
-use super::horizon::draw_prayer_hero;
+use super::horizon::draw_prayer_horizon;
 
 const PRAY_PICKER_TARGETS: PlacePickerTargets = PlacePickerTargets {
     search_input: HoverTarget::PraySearchInput,
@@ -18,46 +23,25 @@ const PRAY_PICKER_TARGETS: PlacePickerTargets = PlacePickerTargets {
     pick_place: HoverTarget::PrayPickPlace,
 };
 
-#[expect(clippy::too_many_arguments, reason = "renders prayer times page")]
-pub(crate) fn draw_pray_page(
-    app: &mut NotchApp,
-    factories: &D2dFactories,
-    surf: &mut D2dSurface,
-    hits: &mut HitMap,
-    px: f32,
-    py: f32,
-    pw: f32,
-    ph: f32,
-    interactive: bool,
-) {
-    let wx = px + 16.0;
-    let wy = py + 4.0;
-    let ww = pw - 32.0;
-    let wh = (ph - 12.0).max(110.0);
+pub(crate) fn draw_pray_page(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, rect: RectF) {
+    let wx = rect.x + 20.0;
+    let wy = rect.y + 2.0;
+    let ww = rect.w - 40.0;
+    let wh = (rect.h - 8.0).max(110.0);
     let s = app.lang.strings();
-
-    let emerald = Color::argb(0xFF, 0x34, 0xD3, 0x99);
-    let gold = Color::argb(0xFF, 0xFB, 0xBF, 0x24);
-    let sunset = Color::argb(0xFF, 0xFB, 0x92, 0x3C);
-    let dusk_violet = Color::argb(0xFF, 0xA7, 0x8B, 0xFA);
 
     if app.pray_picker_open {
         draw_place_picker(
             app,
-            factories,
-            surf,
-            hits,
-            wx,
-            wy,
-            ww,
-            wh,
-            emerald,
-            &app.pray_search_input,
-            app.pray_search_focused,
-            &app.pray_places,
-            true,
-            &PRAY_PICKER_TARGETS,
-            interactive,
+            ctx,
+            RectF::new(wx, wy, ww, wh),
+            PlacePickerState {
+                search_input: &app.pray_search_input,
+                search_focused: app.pray_search_focused,
+                places: &app.pray_places,
+                show_close: true,
+                targets: &PRAY_PICKER_TARGETS,
+            },
         );
         return;
     }
@@ -65,330 +49,296 @@ pub(crate) fn draw_pray_page(
     if app.pray_schedule.is_none() {
         app.recompute_prayer_schedule();
     }
-    let Some(sched) = app.pray_schedule.clone() else {
+    let Some(ref sched) = app.pray_schedule else {
         return;
     };
     let now = Local::now().naive_local();
     let (_, _, place_name) = app.pray_coords_and_place();
     let method = PrayerMethod::from_str_lossy(&app.store.data.settings.pray_method);
 
-    let hero_w = 312.0_f32;
-    draw_prayer_hero(
-        app,
-        factories,
-        surf,
-        hits,
-        &sched,
-        now,
-        &place_name,
-        wx,
-        wy,
-        hero_w,
-        wh,
-        emerald,
-        gold,
-        sunset,
-        dusk_violet,
-        interactive,
-    );
-
-    let rx = wx + hero_w + 12.0;
-    let rw = (ww - hero_w - 12.0).max(260.0);
-
-    let hijri_w = factories
-        .measure_text(&sched.hijri, FontKind::Ui, 11.0, true, false, 180.0, false)
-        .0
-        .min(180.0);
-    surf.draw_text(
-        factories,
-        &sched.hijri,
-        rx + 2.0,
-        wy + 2.0,
-        hijri_w + 4.0,
-        20.0,
-        FontKind::Ui,
+    // Top Controls Row: City Pill + Method Pill (left), Alert + Pre-Alert Pills (right)
+    let city_w = (22.0
+        + ctx
+            .factories
+            .measure_text(
+                &place_name,
+                150.0,
+                TextStyle::measure(FontKind::Ui, 11.0).semibold(),
+            )
+            .0
+        + 12.0)
+        .min(184.0);
+    let city_hov = app.hover == HoverTarget::PrayCityBtn;
+    let city_rect = RectF::new(wx, wy, city_w, 22.0);
+    ctx.surf.fill_rounded_rect(
+        city_rect,
         11.0,
-        true,
-        TEXT_PRIMARY.with_alpha(0.92),
-        HAlign::Left,
-        VAlign::Center,
-        false,
-        false,
-        true,
-        false,
+        if city_hov { SURFACE_HI } else { SURFACE_STEP },
     );
+    ctx.surf
+        .draw_rounded_rect(city_rect, 11.0, HAIRLINE, 1.0, None);
+    ctx.surf.draw_svg_icon(
+        ctx.factories,
+        "lucide:map-pin",
+        (wx + 7.0, wy + 5.5),
+        11.0,
+        SIGNAL_AMBER,
+        1.6,
+    );
+    ctx.surf.draw_text(
+        ctx.factories,
+        &place_name,
+        RectF::new(wx + 21.0, wy, (city_w - 28.0).max(20.0), 22.0),
+        TextStyle::new(FontKind::Ui, 11.0, TEXT_PRIMARY)
+            .semibold()
+            .align(HAlign::Left, VAlign::Center)
+            .ellipsis(),
+    );
+    if ctx.interactive {
+        ctx.hits.push(city_rect, HoverTarget::PrayCityBtn);
+    }
 
     let meth_lbl = method.label();
-    let meth_w = (factories
-        .measure_text(meth_lbl, FontKind::Ui, 10.0, true, false, 100.0, false)
+    let meth_w = (ctx
+        .factories
+        .measure_text(
+            meth_lbl,
+            100.0,
+            TextStyle::measure(FontKind::Ui, 10.5).semibold(),
+        )
         .0
-        + 14.0)
+        + 16.0)
         .max(56.0);
-    let meth_x = rx + hijri_w + 10.0;
+    let meth_x = wx + city_w + 6.0;
     let meth_hov = app.hover == HoverTarget::PrayMethodCycle;
-    surf.fill_rounded_rect(
-        meth_x,
-        wy + 3.0,
-        meth_w,
-        18.0,
-        9.0,
-        9.0,
-        if meth_hov {
-            HOVER_FILL
-        } else {
-            Color::argb(0x14, 0xFF, 0xFF, 0xFF)
-        },
+    let meth_rect = RectF::new(meth_x, wy, meth_w, 22.0);
+    ctx.surf.fill_rounded_rect(
+        meth_rect,
+        11.0,
+        if meth_hov { SURFACE_HI } else { SURFACE_STEP },
     );
-    surf.draw_text(
-        factories,
+    ctx.surf
+        .draw_rounded_rect(meth_rect, 11.0, HAIRLINE, 1.0, None);
+    ctx.surf.draw_text(
+        ctx.factories,
         meth_lbl,
-        meth_x,
-        wy + 3.0,
-        meth_w,
-        18.0,
-        FontKind::Ui,
-        10.0,
-        true,
-        TEXT_SECONDARY.lerp(TEXT_PRIMARY, if meth_hov { 1.0 } else { 0.2 }),
-        HAlign::Center,
-        VAlign::Center,
-        false,
-        false,
-        false,
-        false,
-    );
-    if interactive {
-        hits.push(
-            RectF {
-                x: meth_x,
-                y: wy + 3.0,
-                w: meth_w,
-                h: 18.0,
-            },
-            HoverTarget::PrayMethodCycle,
-        );
-    }
-
-    let syuruq_s = format!("Syuruq {}", format_hm(sched.sunrise));
-    surf.draw_text(
-        factories,
-        &syuruq_s,
-        rx + rw - 100.0,
-        wy + 2.0,
-        98.0,
-        20.0,
-        FontKind::Ui,
-        10.5,
-        false,
-        TEXT_SECONDARY,
-        HAlign::Right,
-        VAlign::Center,
-        true,
-        false,
-        false,
-        false,
-    );
-
-    let pills_y = wy + 26.0;
-    let pills_h = (wh - 26.0).max(80.0);
-    let gap = 6.0_f32;
-    let pill_w = ((rw - 4.0 * gap) / 5.0).max(52.0);
-    let all_passed_today = sched.next_time.date() > sched.date;
-
-    for (i, entry) in sched.prayers.iter().enumerate() {
-        let px_i = rx + (i as f32) * (pill_w + gap);
-        let is_next = i == sched.next_idx;
-        let is_past = !is_next && (all_passed_today || entry.time <= now);
-        let muted = app.is_prayer_muted(&entry.name);
-        let card_op = if is_past { 0.48 } else { 1.0 };
-
-        if is_next {
-            surf.fill_rounded_rect_radial_glow(
-                px_i,
-                pills_y,
-                pill_w,
-                pills_h,
-                14.0,
-                px_i + pill_w * 0.5,
-                pills_y + 10.0,
-                pill_w * 0.85,
-                pills_h * 0.75,
-                gold.with_alpha(0.24),
-                Color::argb(0, 0, 0, 0),
-            );
-            surf.fill_rounded_rect(
-                px_i,
-                pills_y,
-                pill_w,
-                pills_h,
-                14.0,
-                14.0,
-                emerald.with_alpha(0.14),
-            );
-            surf.draw_rounded_rect(
-                px_i,
-                pills_y,
-                pill_w,
-                pills_h,
-                14.0,
-                14.0,
-                gold.lerp(emerald, 0.4).with_alpha(0.60),
-                1.2,
-                None,
-            );
-        } else {
-            surf.fill_rounded_rect(
-                px_i,
-                pills_y,
-                pill_w,
-                pills_h,
-                14.0,
-                14.0,
-                Color::argb(0x0E, 0xFF, 0xFF, 0xFF).with_alpha(card_op),
-            );
-            surf.draw_rounded_rect(
-                px_i,
-                pills_y,
-                pill_w,
-                pills_h,
-                14.0,
-                14.0,
-                Color::argb(0x1A, 0xFF, 0xFF, 0xFF).with_alpha(card_op),
-                1.0,
-                None,
-            );
-        }
-
-        surf.draw_text(
-            factories,
-            &entry.name,
-            px_i + 4.0,
-            pills_y + 10.0,
-            pill_w - 8.0,
-            16.0,
+        meth_rect,
+        TextStyle::new(
             FontKind::Ui,
             10.5,
-            is_next,
-            if is_next {
-                gold.lerp(TEXT_PRIMARY, 0.35)
+            if meth_hov {
+                TEXT_PRIMARY
             } else {
-                TEXT_SECONDARY.with_alpha(card_op)
+                TEXT_SECONDARY
             },
-            HAlign::Center,
-            VAlign::Center,
-            false,
-            false,
-            true,
-            false,
-        );
-
-        let hm = format_hm(entry.time);
-        surf.draw_text(
-            factories,
-            &hm,
-            px_i + 4.0,
-            pills_y + (pills_h - 22.0) * 0.5,
-            pill_w - 8.0,
-            22.0,
-            FontKind::Ui,
-            if is_next { 14.5 } else { 13.0 },
-            true,
-            TEXT_PRIMARY.with_alpha(card_op),
-            HAlign::Center,
-            VAlign::Center,
-            true,
-            false,
-            false,
-            false,
-        );
-
-        let bell_y = pills_y + pills_h - 24.0;
-        let bell_hov = app.hover == HoverTarget::PrayMuteToggle(i);
-        if bell_hov {
-            surf.fill_rounded_rect(
-                px_i + (pill_w - 28.0) * 0.5,
-                bell_y,
-                28.0,
-                18.0,
-                9.0,
-                9.0,
-                HOVER_FILL,
-            );
-        }
-        if is_next && !bell_hov && !muted {
-            surf.draw_text(
-                factories,
-                s.pray_next,
-                px_i + 4.0,
-                bell_y,
-                pill_w - 8.0,
-                18.0,
-                FontKind::Ui,
-                9.5,
-                true,
-                emerald.lerp(TEXT_PRIMARY, 0.25),
-                HAlign::Center,
-                VAlign::Center,
-                false,
-                false,
-                false,
-                false,
-            );
-        } else if is_past && !bell_hov && !muted {
-            surf.draw_text(
-                factories,
-                s.pray_done,
-                px_i + 4.0,
-                bell_y,
-                pill_w - 8.0,
-                18.0,
-                FontKind::Ui,
-                9.5,
-                false,
-                TEXT_SECONDARY.with_alpha(0.7),
-                HAlign::Center,
-                VAlign::Center,
-                false,
-                false,
-                false,
-                false,
-            );
-        } else {
-            surf.draw_text(
-                factories,
-                if muted { "\u{E7ED}" } else { "\u{EA8F}" },
-                px_i + (pill_w - 16.0) * 0.5,
-                bell_y,
-                16.0,
-                18.0,
-                FontKind::Icon,
-                10.0,
-                false,
-                if muted {
-                    TEXT_SECONDARY.with_alpha(0.55)
-                } else if is_next {
-                    emerald
-                } else {
-                    TEXT_SECONDARY
-                },
-                HAlign::Center,
-                VAlign::Center,
-                false,
-                false,
-                false,
-                false,
-            );
-        }
-        if interactive {
-            hits.push(
-                RectF {
-                    x: px_i + 6.0,
-                    y: bell_y - 2.0,
-                    w: pill_w - 12.0,
-                    h: 22.0,
-                },
-                HoverTarget::PrayMuteToggle(i),
-            );
-        }
+        )
+        .semibold()
+        .align(HAlign::Center, VAlign::Center),
+    );
+    if ctx.interactive {
+        ctx.hits.push(meth_rect, HoverTarget::PrayMethodCycle);
     }
+
+    let alerts_on = app.store.data.settings.pray_alerts_enabled;
+    let pre_mins = app.store.data.settings.pray_pre_alert_minutes;
+    let pre_lbl = format!("{pre_mins}m");
+    let pre_w = 36.0_f32;
+    let pre_x = wx + ww - pre_w;
+    let pre_hov = app.hover == HoverTarget::PrayPreAlertToggle;
+    let pre_rect = RectF::new(pre_x, wy, pre_w, 22.0);
+    ctx.surf.fill_rounded_rect(
+        pre_rect,
+        11.0,
+        if pre_hov {
+            HOVER_FILL
+        } else if alerts_on && pre_mins > 0 {
+            SIGNAL_SOFT
+        } else {
+            SURFACE_STEP
+        },
+    );
+    ctx.surf.draw_text(
+        ctx.factories,
+        &pre_lbl,
+        pre_rect,
+        TextStyle::new(
+            FontKind::Num,
+            11.0,
+            if alerts_on && pre_mins > 0 {
+                SIGNAL_AMBER
+            } else {
+                TEXT_SECONDARY
+            },
+        )
+        .semibold()
+        .align(HAlign::Center, VAlign::Center)
+        .tabular(),
+    );
+    if ctx.interactive {
+        ctx.hits.push(pre_rect, HoverTarget::PrayPreAlertToggle);
+    }
+
+    let alert_lbl = if alerts_on {
+        s.pray_alert_on
+    } else {
+        s.pray_alert_off
+    };
+    let alert_w = (22.0
+        + ctx
+            .factories
+            .measure_text(
+                alert_lbl,
+                64.0,
+                TextStyle::measure(FontKind::Ui, 10.5).semibold(),
+            )
+            .0
+        + 10.0)
+        .max(52.0);
+    let alert_x = pre_x - 6.0 - alert_w;
+    let alert_hov = app.hover == HoverTarget::PrayAlertToggle;
+    let alert_rect = RectF::new(alert_x, wy, alert_w, 22.0);
+    ctx.surf.fill_rounded_rect(
+        alert_rect,
+        11.0,
+        if alert_hov {
+            HOVER_FILL
+        } else if alerts_on {
+            SIGNAL_SOFT
+        } else {
+            SURFACE_STEP
+        },
+    );
+    ctx.surf.draw_svg_icon(
+        ctx.factories,
+        if alerts_on {
+            "lucide:bell"
+        } else {
+            "lucide:bell-off"
+        },
+        (alert_x + 7.0, wy + 5.5),
+        11.0,
+        if alerts_on {
+            SIGNAL_AMBER
+        } else {
+            TEXT_SECONDARY
+        },
+        1.6,
+    );
+    ctx.surf.draw_text(
+        ctx.factories,
+        alert_lbl,
+        RectF::new(alert_x + 21.0, wy, (alert_w - 27.0).max(16.0), 22.0),
+        TextStyle::new(
+            FontKind::Ui,
+            10.5,
+            if alerts_on {
+                SIGNAL_AMBER
+            } else {
+                TEXT_SECONDARY
+            },
+        )
+        .semibold()
+        .align(HAlign::Left, VAlign::Center),
+    );
+    if ctx.interactive {
+        ctx.hits.push(alert_rect, HoverTarget::PrayAlertToggle);
+    }
+
+    // Full-Width Panoramic Celestial Horizon Arc
+    let arc_top = wy + 26.0;
+    let arc_h = (wh - 66.0).max(72.0);
+    draw_prayer_horizon(app, ctx, sched, now, RectF::new(wx, arc_top, ww, arc_h));
+
+    // Bottom Telemetry Strip
+    let strip_y = wy + wh - 36.0;
+    ctx.surf.fill_rect(wx, strip_y, ww, 1.0, HAIRLINE);
+    let next_entry = &sched.prayers[sched.next_idx];
+    let next_hm = format_hm(sched.next_time);
+    let countdown = format_countdown(now, sched.next_time);
+    let hm_w = ctx
+        .factories
+        .measure_text(
+            &next_hm,
+            120.0,
+            TextStyle::measure(FontKind::Num, 26.0).semibold().tabular(),
+        )
+        .0;
+    ctx.surf.draw_text(
+        ctx.factories,
+        &next_hm,
+        RectF::new(wx, strip_y + 4.0, hm_w + 4.0, 32.0),
+        TextStyle::new(FontKind::Num, 26.0, TEXT_PRIMARY)
+            .semibold()
+            .align(HAlign::Left, VAlign::Center)
+            .tabular(),
+    );
+    let name_x = wx + hm_w + 10.0;
+    let name_w = ctx
+        .factories
+        .measure_text(
+            next_entry.name,
+            120.0,
+            TextStyle::measure(FontKind::Ui, 13.0).semibold(),
+        )
+        .0;
+    ctx.surf.draw_text(
+        ctx.factories,
+        next_entry.name,
+        RectF::new(name_x, strip_y + 6.0, name_w + 4.0, 28.0),
+        TextStyle::new(FontKind::Ui, 13.0, SIGNAL_AMBER)
+            .semibold()
+            .align(HAlign::Left, VAlign::Center),
+    );
+    let cd_str = format!("-{countdown}");
+    let cd_w = (ctx
+        .factories
+        .measure_text(
+            &cd_str,
+            96.0,
+            TextStyle::measure(FontKind::Num, 11.0).semibold().tabular(),
+        )
+        .0
+        + 16.0)
+        .max(68.0);
+    let cd_x = name_x + name_w + 12.0;
+    let cd_y = strip_y + 9.0;
+    let cd_rect = RectF::new(cd_x, cd_y, cd_w, 22.0);
+    ctx.surf.fill_rounded_rect(cd_rect, 11.0, SIGNAL_SOFT);
+    ctx.surf.draw_text(
+        ctx.factories,
+        &cd_str,
+        cd_rect,
+        TextStyle::new(FontKind::Num, 11.0, SIGNAL_AMBER)
+            .semibold()
+            .align(HAlign::Center, VAlign::Center)
+            .tabular(),
+    );
+
+    let syuruq_s = format!("Syuruq {}", format_hm(sched.sunrise));
+    let sy_w = ctx
+        .factories
+        .measure_text(
+            &syuruq_s,
+            120.0,
+            TextStyle::measure(FontKind::Num, 11.5).tabular(),
+        )
+        .0;
+    ctx.surf.draw_text(
+        ctx.factories,
+        &syuruq_s,
+        RectF::new(wx + ww - sy_w - 2.0, strip_y + 6.0, sy_w + 2.0, 28.0),
+        TextStyle::new(FontKind::Num, 11.5, TEXT_HINT)
+            .align(HAlign::Right, VAlign::Center)
+            .tabular(),
+    );
+    let hijri_x = cd_x + cd_w + 12.0;
+    let hijri_w = (wx + ww - sy_w - 14.0 - hijri_x).max(40.0);
+    ctx.surf.draw_text(
+        ctx.factories,
+        &sched.hijri,
+        RectF::new(hijri_x, strip_y + 6.0, hijri_w, 28.0),
+        TextStyle::new(FontKind::Ui, 11.5, TEXT_SECONDARY)
+            .align(HAlign::Right, VAlign::Center)
+            .ellipsis(),
+    );
 }

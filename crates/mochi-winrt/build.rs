@@ -46,8 +46,8 @@ fn decode_xml(s: &str) -> String {
     out
 }
 
-fn parse_resx(path: &PathBuf) -> BTreeMap<String, String> {
-    let xml = fs::read_to_string(path).expect("read resx");
+fn parse_resx(path: &PathBuf) -> Result<BTreeMap<String, String>, std::io::Error> {
+    let xml = fs::read_to_string(path)?;
     let mut map = BTreeMap::new();
     let mut pos = 0usize;
     while let Some(start) = xml[pos..].find("<data ") {
@@ -77,7 +77,7 @@ fn parse_resx(path: &PathBuf) -> BTreeMap<String, String> {
         let val = decode_xml(&val_rest[..val_end]);
         map.insert(key.to_string(), val);
     }
-    map
+    Ok(map)
 }
 
 fn to_snake(name: &str) -> String {
@@ -99,8 +99,8 @@ fn to_snake(name: &str) -> String {
     out
 }
 
-fn main() {
-    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let en_path = manifest.join("resources/Strings.resx");
     let id_path = manifest.join("resources/Strings.id.resx");
     println!("cargo:rerun-if-changed={}", en_path.display());
@@ -108,8 +108,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MOCHI_GOOGLE_CLIENT_ID");
     println!("cargo:rerun-if-env-changed=MOCHI_GOOGLE_CLIENT_SECRET");
 
-    let en = parse_resx(&en_path);
-    let id = parse_resx(&id_path);
+    let en = parse_resx(&en_path)?;
+    let id = parse_resx(&id_path)?;
     for key in en.keys() {
         assert!(
             id.contains_key(key),
@@ -139,6 +139,7 @@ fn main() {
     }
     code.push_str("};\n");
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    fs::write(out_dir.join("strings_gen.rs"), code).expect("write strings_gen.rs");
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
+    fs::write(out_dir.join("strings_gen.rs"), code)?;
+    Ok(())
 }

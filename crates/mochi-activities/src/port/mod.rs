@@ -54,32 +54,47 @@ fn is_private_use(c: char) -> bool {
 
 pub(super) fn clean_text(text: Option<&str>, max: usize) -> Option<String> {
     let text = text?;
-    let mut units: Vec<u16> = Vec::with_capacity(text.len());
+    if max == 0 {
+        return Some(String::new());
+    }
+    let mut out = String::with_capacity(text.len().min(max.saturating_mul(2)) + 3);
+    let mut utf16_len = 0usize;
     let mut space = false;
+    let mut truncated = false;
     for c in text.chars() {
         if c.is_whitespace() || c.is_control() {
-            space = !units.is_empty();
+            space = !out.is_empty();
             continue;
         }
         if is_format_char(c) || c == '\u{2028}' || c == '\u{2029}' || is_private_use(c) {
             continue;
         }
         if space {
-            units.push(b' ' as u16);
+            if utf16_len + 1 > max {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            utf16_len += 1;
+            space = false;
         }
-        space = false;
-        let mut buf = [0u16; 2];
-        units.extend_from_slice(c.encode_utf16(&mut buf));
+        let c_units = c.len_utf16();
+        if utf16_len + c_units > max {
+            truncated = true;
+            break;
+        }
+        out.push(c);
+        utf16_len += c_units;
     }
-    if units.len() > max {
-        let prev = units[max - 2];
-        let cut = if (0xD800..=0xDBFF).contains(&prev) {
-            max - 2
-        } else {
-            max - 1
-        };
-        units.truncate(cut);
-        units.push(0x2026); // '…'
+    if truncated {
+        let keep = max.saturating_sub(1);
+        while utf16_len > keep {
+            let Some(popped) = out.pop() else {
+                break;
+            };
+            utf16_len = utf16_len.saturating_sub(popped.len_utf16());
+        }
+        out.push('\u{2026}'); // '…'
     }
-    Some(String::from_utf16_lossy(&units))
+    Some(out)
 }

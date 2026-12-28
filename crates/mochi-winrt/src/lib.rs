@@ -1,7 +1,20 @@
+//! Windows platform layer for Mochi: WinRT/COM/CoreAudio/DPAPI/WinHTTP
+//! bindings plus the named-pipe IPC service.
+//!
+//! Every module here is public API consumed by `mochi-ui` and
+//! `mochi-desktop` (agent setup, audio, calendar/tasks sync, clipboard,
+//! error types, Google OAuth, HTTP transport, location, lyrics, media,
+//! monitors, native helpers, notifications, paths/logging, pipe, strings,
+//! sysinfo probes, system actions, updates, watchers, weather). The domain
+//! crates are re-exported so consumers need a single dependency; nothing in
+//! this crate is an accidental internal — narrow a module to `pub(crate)`
+//! only together with its external call sites.
+
 pub mod agent_setup;
 pub mod audio;
 pub mod calendar;
 pub mod clipboard;
+pub mod error;
 pub mod google;
 pub mod http;
 pub mod location;
@@ -12,7 +25,10 @@ pub mod native;
 pub mod notifications;
 pub mod paths;
 pub mod pipe;
+pub mod raii;
 pub mod strings;
+pub mod sysinfo;
+pub mod system_actions;
 pub mod tasks;
 pub mod updates;
 pub mod watchers;
@@ -31,6 +47,7 @@ pub use mochi_presence;
 pub use mochi_shelf;
 pub use mochi_spring;
 pub use mochi_store;
+pub use mochi_system;
 pub use mochi_tasks;
 pub use mochi_updates;
 pub use mochi_water;
@@ -108,5 +125,14 @@ mod tests {
     fn monitors_returns_at_least_one_display() {
         let all = Monitors::all(Language::En);
         assert!(!all.is_empty());
+    }
+
+    #[test]
+    fn sysinfo_probe_returns_cpu_and_memory() {
+        let snap = crate::sysinfo::probe_snapshot_once();
+        assert!(!snap.cpu.name.is_empty());
+        assert!(snap.cpu.logical_cores >= 1);
+        assert!(snap.memory.total_bytes > 0);
+        assert!(!snap.disk.volumes.is_empty());
     }
 }

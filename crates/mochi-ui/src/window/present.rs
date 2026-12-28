@@ -7,15 +7,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, 
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, IsWindowVisible, KillTimer, PostMessageW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE,
-    SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_TRANSPARENT,
+    SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT,
 };
 use windows_core::PCWSTR;
 
 use mochi_winrt::monitors::Monitors;
 use mochi_winrt::native::{get_cursor_pos, to_wide, trim_working_set};
 
-use crate::render::render_notch;
-use crate::state::{EXPANDED_WIDE, HoverTarget};
+use crate::render::{HitMapOrigin, hits_are_usable, render_notch_into};
+use crate::state::{EAR, EXPANDED_WIDE, HoverTarget};
 
 use super::{TIMER_HOVER_WATCH, TIMER_MAIN, WM_SYNC_CLICK_THROUGH, WindowHost};
 
@@ -85,11 +86,20 @@ pub(super) fn render_and_present(host: &mut WindowHost) {
         if let Ok(mut app) = host.app.try_borrow_mut() {
             app.window_screen_origin = (px, py);
             app.window_scale = scale;
-            host.hits = render_notch(&mut app, &host.factories, &mut host.surface);
+            render_notch_into(&mut app, &host.factories, &mut host.surface, &mut host.hits);
+            // Record the geometry this map was built at (DIP dimensions matching
+            // `hits_are_usable`) so hit-testing outside the render path can tell
+            // a live map from a stale one on both 100% and HiDPI displays.
+            host.hits_origin = HitMapOrigin::from_window(px, py, win_w, win_h, scale);
             app.dirty = false;
         }
-        host.surface.end_draw();
-        host.surface.present_layered(host.hwnd, px, py);
+        if !host.surface.end_draw_and_present(host.hwnd, px, py)
+            && let Ok(mut app) = host.app.try_borrow_mut()
+        {
+            // `EndDraw` or swapchain `Present` failed (or recovered from device lost),
+            // so re-arm `dirty` to redraw on the next tick.
+            app.dirty = true;
+        }
         if let Some(ref mut pb) = host.perf_bench {
             pb.renders += 1;
             if let Some(t0) = render_start {
@@ -100,7 +110,8 @@ pub(super) fn render_and_present(host: &mut WindowHost) {
         }
     }
     host.rendering = false;
-    let _ = apply_click_through_from_cursor(host);
+    let eval = apply_click_through_from_cursor(host);
+    let _ = apply_hover_from_eval(host, eval);
 }
 
 pub(super) fn host_cursor_pos(host: &WindowHost) -> Option<(i32, i32)> {
@@ -113,8 +124,8 @@ pub(super) fn host_cursor_pos(host: &WindowHost) -> Option<(i32, i32)> {
 
 struct ClickThroughEval {
     entered: bool,
-    left: bool,
     target: HoverTarget,
+    map_usable: bool,
     dip: Option<(f32, f32)>,
     in_drag_approach: bool,
     drag_proximity: f64,
@@ -142,7 +153,9 @@ fn set_click_through(host: &mut WindowHost, transparent: bool) {
     unsafe {
         let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let next = if transparent {
-            cur | (WS_EX_TRANSPARENT.0 as isize)
+            // `WS_EX_LAYERED` MUST accompany `WS_EX_TRANSPARENT` even on DirectComposition
+            // (`WS_EX_NOREDIRECTIONBITMAP`) windows so Windows passes clicks across processes.
+            cur | (WS_EX_LAYERED.0 as isize) | (WS_EX_TRANSPARENT.0 as isize)
         } else {
             cur & !(WS_EX_TRANSPARENT.0 as isize)
         };
@@ -166,23 +179,47 @@ fn set_click_through(host: &mut WindowHost, transparent: bool) {
     }
 }
 
+pub(super) fn hover_watch_interval_ms(
+    click_through: bool,
+    was_visible: bool,
+    near_notch: bool,
+    cursor_moved: bool,
+    recently_moved: bool,
+) -> u32 {
+    if !click_through || !was_visible {
+        return 0;
+    }
+    if near_notch {
+        if cursor_moved {
+            16
+        } else if recently_moved {
+            50
+        } else {
+            120
+        }
+    } else if cursor_moved {
+        60
+    } else if recently_moved {
+        120
+    } else {
+        0
+    }
+}
+
 pub(super) fn update_hover_watch_timer(
     host: &mut WindowHost,
     near_notch: bool,
     cursor_moved: bool,
 ) {
     host.last_hover_near = near_notch;
-    let desired = if host.click_through && host.was_visible {
-        if !cursor_moved {
-            if near_notch { 250 } else { 0 }
-        } else if near_notch {
-            33
-        } else {
-            160
-        }
-    } else {
-        0
-    };
+    let recently_moved = host.last_cursor_move_at.elapsed() < Duration::from_secs(2);
+    let desired = hover_watch_interval_ms(
+        host.click_through,
+        host.was_visible,
+        near_notch,
+        cursor_moved,
+        recently_moved,
+    );
     if host.hover_watch_ms == desired {
         return;
     }
@@ -237,15 +274,79 @@ pub(super) fn schedule_click_through_sync(host: &mut WindowHost) {
     }
 }
 
+/// True when `(x, y)` (client DIPs) falls inside the live notch silhouette derived
+/// from the current spring dimensions. Used as a geometry fallback while the hit map
+/// is mid-animation so in-flight springs never turn on click-through under the cursor
+/// or swallow clicks on the collapsed notch.
+pub(super) fn cursor_in_live_notch_bounds(
+    x: f32,
+    y: f32,
+    win_w: f32,
+    notch_w: f32,
+    notch_h: f32,
+) -> bool {
+    let cx = win_w * 0.5;
+    let half_w = notch_w * 0.5 + EAR as f32;
+    (x - cx).abs() <= half_w && (0.0..=notch_h).contains(&y)
+}
+
+/// Hit test against the current hit map, or None when it is stale.
+pub(super) fn hit_target_at(host: &WindowHost, x: f32, y: f32) -> HoverTarget {
+    if hits_current(host) {
+        host.hits.hit_test(x, y)
+    } else {
+        HoverTarget::None
+    }
+}
+
+/// Hit test for click events: uses the rendered hit map when settled, and falls back
+/// to the live collapsed notch silhouette while a compact animation is in flight so
+/// clicking the collapsed notch is never silently ignored.
+pub(super) fn hit_target_for_click(host: &WindowHost, x: f32, y: f32) -> HoverTarget {
+    if hits_current(host) {
+        return host.hits.hit_test(x, y);
+    }
+    if let Ok(app) = host.app.try_borrow()
+        && !app.expanded
+        && cursor_in_live_notch_bounds(
+            x,
+            y,
+            app.window_w as f32,
+            app.width.value.max(120.0) as f32,
+            app.height.value.max(30.0) as f32,
+        )
+    {
+        return HoverTarget::Notch;
+    }
+    HoverTarget::None
+}
+/// True when host.hits still describes the frame currently on screen.
+///
+/// hit_test callers run outside the render path (OS WM_NCHITTEST, timer-driven
+/// click-through sync, mouse handlers), so a map left over from a previous window
+/// size or an in-flight spring would report targets that are not where the cursor is.
+pub(super) fn hits_current(host: &WindowHost) -> bool {
+    let app = match host.app.try_borrow() {
+        Ok(a) => a,
+        Err(_) => return false,
+    };
+    hits_are_usable(
+        &host.hits_origin,
+        app.window_w,
+        app.window_h,
+        app.window_screen_origin,
+        host.last_scale,
+        app.animating,
+    )
+}
 fn apply_click_through_from_cursor(host: &mut WindowHost) -> ClickThroughEval {
     if !host.was_visible {
-        let prev = host.click_through;
         set_click_through(host, true);
         update_hover_watch_timer(host, false, false);
         return ClickThroughEval {
             entered: false,
-            left: !prev,
             target: HoverTarget::None,
+            map_usable: false,
             dip: None,
             in_drag_approach: false,
             drag_proximity: 0.0,
@@ -254,13 +355,12 @@ fn apply_click_through_from_cursor(host: &mut WindowHost) -> ClickThroughEval {
     }
 
     let Some((x, y)) = cursor_dip(host) else {
-        let prev = host.click_through;
         set_click_through(host, true);
         update_hover_watch_timer(host, false, false);
         return ClickThroughEval {
             entered: false,
-            left: !prev,
             target: HoverTarget::None,
+            map_usable: false,
             dip: None,
             in_drag_approach: false,
             drag_proximity: 0.0,
@@ -271,7 +371,7 @@ fn apply_click_through_from_cursor(host: &mut WindowHost) -> ClickThroughEval {
     let Ok((seeking, drop_hinting, win_w, notch_w, notch_h, was_approaching)) =
         host.app.try_borrow().map(|app| {
             (
-                app.seeking,
+                app.is_dragging_slider(),
                 app.drop_hinting,
                 app.window_w as f32,
                 app.width.value.max(120.0) as f32,
@@ -282,8 +382,8 @@ fn apply_click_through_from_cursor(host: &mut WindowHost) -> ClickThroughEval {
     else {
         return ClickThroughEval {
             entered: false,
-            left: false,
             target: HoverTarget::None,
+            map_usable: false,
             dip: Some((x, y)),
             in_drag_approach: false,
             drag_proximity: 0.0,
@@ -308,12 +408,20 @@ fn apply_click_through_from_cursor(host: &mut WindowHost) -> ClickThroughEval {
     };
     let clear_drag_approach = was_approaching && !in_drag_approach && !in_drag_catch;
 
-    let target = host.hits.hit_test(x, y);
+    let map_usable = hits_current(host);
+    let target = if map_usable {
+        host.hits.hit_test(x, y)
+    } else {
+        HoverTarget::None
+    };
+
     let in_drop_target =
         drop_hinting && ((x - cx).abs() <= 380.0 && (0.0..=EXPANDED_WIDE.1 as f32).contains(&y));
-    let should_capture = seeking || in_drop_target || in_drag_catch || target != HoverTarget::None;
+    let in_live_notch = !map_usable && cursor_in_live_notch_bounds(x, y, win_w, notch_w, notch_h);
+    let should_capture =
+        seeking || in_drop_target || in_drag_catch || target != HoverTarget::None || in_live_notch;
     let near_notch = ole_drag
-        || ((x - cx).abs() <= notch_w * 0.5 + 80.0 && (-8.0..=notch_h + 60.0).contains(&y));
+        || ((x - cx).abs() <= notch_w * 0.5 + 110.0 && (-8.0..=notch_h + 96.0).contains(&y));
 
     let prev = host.click_through;
     set_click_through(host, !should_capture);
@@ -321,8 +429,8 @@ fn apply_click_through_from_cursor(host: &mut WindowHost) -> ClickThroughEval {
 
     ClickThroughEval {
         entered: prev && !host.click_through,
-        left: !prev && host.click_through,
         target,
+        map_usable,
         dip: Some((x, y)),
         in_drag_approach,
         drag_proximity,
@@ -330,10 +438,15 @@ fn apply_click_through_from_cursor(host: &mut WindowHost) -> ClickThroughEval {
     }
 }
 
-pub(super) fn sync_click_through(host: &mut WindowHost) {
-    let eval = apply_click_through_from_cursor(host);
+fn apply_hover_from_eval(host: &mut WindowHost, eval: ClickThroughEval) -> bool {
     let mut need_render = false;
     if let Ok(mut app) = host.app.try_borrow_mut() {
+        // Always refresh the last known cursor position: geometric leave
+        // evidence in poll_periodic depends on it, and entry-only updates
+        // left it frozen inside the panel after the cursor had moved away.
+        if let Some((x, y)) = eval.dip {
+            app.cursor_dip = (f64::from(x), f64::from(y));
+        }
         if eval.in_drag_approach
             && let Some((x, y)) = eval.dip
         {
@@ -346,22 +459,33 @@ pub(super) fn sync_click_through(host: &mut WindowHost) {
             app.clear_drag_approach(Some(&host.factories));
         }
 
-        if eval.entered
-            && let Some((x, y)) = eval.dip
-        {
-            app.cursor_dip = (f64::from(x), f64::from(y));
-            let prev = app.hover;
-            app.hover = eval.target;
-            if eval.target != HoverTarget::None {
-                if app.expanded {
-                    app.hover_deadline = None;
-                    app.pending_expand = false;
-                } else if eval.target == HoverTarget::Bubble {
+        // One transition decision for every path. `entered` is the
+        // click-through true->false edge; if the window was already capturing,
+        // that edge never fires while the cursor sits on the notch, so a
+        // collapsed target with no recorded hover also counts as entry. A
+        // stale map (`map_usable == false`) holds the previous hover instead
+        // of inventing a leave.
+        let prev_hover = app.hover;
+        let transition = crate::state::HoverTransition::from(
+            app.expanded,
+            prev_hover,
+            eval.target,
+            eval.entered
+                || (!app.expanded
+                    && eval.target != HoverTarget::None
+                    && prev_hover == HoverTarget::None),
+            eval.map_usable,
+        );
+        match transition {
+            crate::state::HoverTransition::Hold => {}
+            crate::state::HoverTransition::EnterCollapsed => {
+                app.hover = eval.target;
+                if eval.target == HoverTarget::Bubble {
                     if app.pending_expand {
                         app.hover_deadline = None;
                         app.pending_expand = false;
                     }
-                } else if prev == HoverTarget::None || prev == HoverTarget::Bubble {
+                } else {
                     app.pinned_until = None;
                     app.pending_expand = true;
                     app.hover_from = get_cursor_pos().unwrap_or((0, 0));
@@ -372,29 +496,43 @@ pub(super) fn sync_click_through(host: &mut WindowHost) {
                             ),
                     );
                 }
+                if app.hover != prev_hover {
+                    app.dirty = true;
+                }
             }
-            if app.hover != prev {
+            crate::state::HoverTransition::HoverInside => {
+                app.hover = eval.target;
+                app.hover_deadline = None;
+                app.pending_expand = false;
+                if app.hover != prev_hover {
+                    app.dirty = true;
+                }
+            }
+            crate::state::HoverTransition::LeaveExpanded => {
+                app.hover = HoverTarget::None;
+                app.peeking = false;
+                if !app.is_dragging_slider()
+                    && app.task_input.is_empty()
+                    && !app.agent_prompt_focused
+                    && app.agent_prompt_input.is_empty()
+                {
+                    // Re-arm on every encounter with a non-interactive region,
+                    // matching `handle_wm_mousemove`/`handle_wm_mouseleave`; a
+                    // one-shot timer here collapsed the panel while the cursor
+                    // was still inside it.
+                    app.hover_deadline = Some(Instant::now() + Duration::from_millis(350));
+                }
                 app.dirty = true;
             }
-        } else if eval.left && app.hover != HoverTarget::None {
-            app.hover = HoverTarget::None;
-            app.peeking = false;
-            if app.expanded
-                && !app.seeking
-                && app.task_input.is_empty()
-                && !app.agent_prompt_focused
-                && app.agent_prompt_input.is_empty()
-            {
-                app.pending_expand = false;
-                app.hover_deadline = Some(Instant::now() + Duration::from_millis(350));
-            } else if !app.expanded {
-                app.hover_deadline = None;
-            }
-            app.dirty = true;
         }
         need_render = app.dirty;
     }
-    if need_render {
+    need_render
+}
+
+pub(super) fn sync_click_through(host: &mut WindowHost) {
+    let eval = apply_click_through_from_cursor(host);
+    if apply_hover_from_eval(host, eval) {
         render_and_present(host);
     }
 }
@@ -446,5 +584,50 @@ pub(super) fn sync_drag_approach(host: &mut WindowHost) {
     };
     if !still_inside && let Ok(mut app) = host.app.try_borrow_mut() {
         app.clear_drag_approach(Some(&host.factories));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cursor_in_live_notch_bounds, hover_watch_interval_ms};
+
+    #[test]
+    fn hover_watch_cadence_stays_responsive_near_notch_and_zero_when_idle_away() {
+        // Capturing or hidden never needs polling.
+        assert_eq!(hover_watch_interval_ms(false, true, true, true, true), 0);
+        assert_eq!(hover_watch_interval_ms(true, false, true, true, true), 0);
+
+        // Near the notch: 16ms moving, 50ms recently paused, 120ms long-paused.
+        assert_eq!(hover_watch_interval_ms(true, true, true, true, true), 16);
+        assert_eq!(hover_watch_interval_ms(true, true, true, false, true), 50);
+        assert_eq!(hover_watch_interval_ms(true, true, true, false, false), 120);
+
+        // Away from notch: 60ms moving, 120ms brief pause, 0ms when truly idle.
+        assert_eq!(hover_watch_interval_ms(true, true, false, true, true), 60);
+        assert_eq!(hover_watch_interval_ms(true, true, false, false, true), 120);
+        assert_eq!(hover_watch_interval_ms(true, true, false, false, false), 0);
+    }
+
+    #[test]
+    fn live_notch_bounds_exclude_shadow_padding_below_and_beside_notch() {
+        // Compact notch: 200x32 centered in a 300x68 window (36 DIP shadow below).
+        assert!(cursor_in_live_notch_bounds(150.0, 16.0, 300.0, 200.0, 32.0));
+        assert!(cursor_in_live_notch_bounds(150.0, 32.0, 300.0, 200.0, 32.0));
+        // Sculpted ear shoulders (+8 DIP) stay inside.
+        assert!(cursor_in_live_notch_bounds(42.0, 10.0, 300.0, 200.0, 32.0));
+        assert!(cursor_in_live_notch_bounds(258.0, 10.0, 300.0, 200.0, 32.0));
+
+        // Shadow area directly below the notch MUST remain click-through.
+        assert!(!cursor_in_live_notch_bounds(
+            150.0, 33.0, 300.0, 200.0, 32.0
+        ));
+        assert!(!cursor_in_live_notch_bounds(
+            150.0, 50.0, 300.0, 200.0, 32.0
+        ));
+        // Shadow area outside horizontal shoulders MUST remain click-through.
+        assert!(!cursor_in_live_notch_bounds(35.0, 16.0, 300.0, 200.0, 32.0));
+        assert!(!cursor_in_live_notch_bounds(
+            265.0, 16.0, 300.0, 200.0, 32.0
+        ));
     }
 }

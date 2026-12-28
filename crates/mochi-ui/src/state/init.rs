@@ -8,6 +8,8 @@ use chrono::{Datelike, Local, Timelike};
 
 use mochi_winrt::google::GoogleAuth;
 use mochi_winrt::lyrics::LyricsService;
+use mochi_winrt::mochi_system::actions::QuickActionsSnapshot;
+use mochi_winrt::mochi_system::telemetry::{SystemSubTab, TelemetryHistory};
 use mochi_winrt::notifications::NotificationAccess;
 use mochi_winrt::paths::AppStore;
 use mochi_winrt::strings::{Language, LiveLanguage};
@@ -21,7 +23,7 @@ use crate::theme::DEFAULT_ACCENT;
 
 use super::{
     COMPACT_IDLE, COMPACT_RADIUS, FrameTimings, HoverTarget, NotchApp, NotchPage, OnlineSyncConfig,
-    Spring, TAB_INACTIVE_W,
+    Spring, TAB_COUNT, TAB_INACTIVE_W,
 };
 
 impl NotchApp {
@@ -114,6 +116,8 @@ impl NotchApp {
                 s.damping_ratio = 0.82;
                 s
             }),
+            tab_active_widths: [76.0; TAB_COUNT],
+            tab_active_widths_key: None,
             tab_pill_x: {
                 let mut s = Spring::new(0.0, 0.1);
                 s.stiffness = 480.0;
@@ -126,7 +130,7 @@ impl NotchApp {
                 s.damping_ratio = 0.80;
                 s
             },
-            tab_hover_anim: [0.0; 10],
+            tab_hover_anim: [0.0; TAB_COUNT],
             gear_hover_anim: 0.0,
             tab_bounce_t: 1.0,
             page_slide_dir: 0.0,
@@ -136,10 +140,8 @@ impl NotchApp {
             compact_incoming: None,
             compact_swap_phase: 0.0,
             compact_marquee_offset: 0.0,
-            compact_marquee_t: 0.0,
             compact_marquee_active: false,
             title_marquee_offset: 0.0,
-            title_marquee_t: 0.0,
             title_marquee_active: false,
             title_reveal_at: None,
 
@@ -232,7 +234,6 @@ impl NotchApp {
             google_auth: Arc::new(Mutex::new(GoogleAuth::new())),
             calendars: Vec::new(),
             calendar_events: Vec::new(),
-            calendar_sent: HashSet::new(),
             calendar_fetching: false,
             calendar_connecting: false,
             calendar_cancel: None,
@@ -266,11 +267,9 @@ impl NotchApp {
             weather_report: None,
             weather_places: Vec::new(),
             weather_searching: false,
-            weather_last_rain_notice: None,
             weather_picker_open: false,
             weather_search_input: String::new(),
             weather_search_focused: false,
-            weather_anim_phase: 0.0,
 
             pray_schedule: None,
             pray_sent_tags: HashSet::new(),
@@ -278,7 +277,14 @@ impl NotchApp {
             pray_search_input: String::new(),
             pray_search_focused: false,
             pray_places: Vec::new(),
-            pray_anim_phase: 0.0,
+
+            quick_actions: QuickActionsSnapshot::default(),
+            action_slider_drag: None,
+            action_confirm: None,
+            action_error: None,
+            system_subtab: SystemSubTab::Overview,
+            system_snapshot: None,
+            system_history: TelemetryHistory::default(),
 
             update_checking: false,
             update_installing: false,
@@ -290,6 +296,8 @@ impl NotchApp {
             power_watcher: PowerWatcher::new(),
             media_service: None,
             audio_service: None,
+            action_service: None,
+            sysinfo_service: None,
             lyrics_service: Arc::new(LyricsService::new()),
             stop_flag: Arc::new(AtomicBool::new(false)),
             online_sync: Arc::new((Mutex::new(initial_online_cfg), Condvar::new())),
@@ -310,6 +318,7 @@ impl NotchApp {
             last_gaze_idle_at: Instant::now(),
             last_clock_sec: now_local.second(),
             last_clock_minute: u32::MAX,
+            clock_text: String::new(),
             last_focus_sec: u64::MAX,
             last_prayer_check_min: u32::MAX,
 
@@ -317,7 +326,6 @@ impl NotchApp {
             bench_variant,
             shots_dir,
             frame_timings: FrameTimings::new(frames_path),
-            bench_started_at: Instant::now(),
             bench_cycle: 1,
             bench_step: 0,
             bench_next_step_at: None,
@@ -325,25 +333,6 @@ impl NotchApp {
             bench_cursor_px: None,
         };
 
-        if !cfg!(test) && app.bench.is_none() && app.shots_dir.is_none() {
-            let setup = mochi_winrt::agent_setup::AgentSetup::for_this_user();
-            if !app.store.data.settings.copilot_hooks_initialized
-                && app.store.data.settings.activities_enabled
-                && mochi_winrt::agent_setup::AgentSetup::has_cli()
-                && setup.status("copilot") == mochi_winrt::agent_setup::AgentStatus::Off
-            {
-                let _ = setup.set("copilot", true);
-                app.store.data.settings.copilot_hooks_initialized = true;
-                app.store.save_now();
-            } else if setup.status("copilot") == mochi_winrt::agent_setup::AgentStatus::On {
-                setup.upgrade_copilot_if_needed();
-            }
-            if setup.status("cursor") == mochi_winrt::agent_setup::AgentStatus::On {
-                setup.upgrade_cursor_if_needed();
-            }
-            app.copilot_hooks_on =
-                setup.status("copilot") == mochi_winrt::agent_setup::AgentStatus::On;
-        }
         app.load_shelf_from_store();
         app.load_clipboard_from_store();
         app.recompute_prayer_schedule();

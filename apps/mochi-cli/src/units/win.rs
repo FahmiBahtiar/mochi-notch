@@ -16,18 +16,18 @@ use windows_sys::Win32::Security::{
     TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FlushFileBuffers,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     GetFileVersionInfoSizeW, GetFileVersionInfoW, OPEN_EXISTING, ReadFile, SECURITY_IDENTIFICATION,
     SECURITY_SQOS_PRESENT, SYNCHRONIZE, VerQueryValueW, WriteFile,
 };
 use windows_sys::Win32::System::Console::GetConsoleWindow;
-use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenMutexW, OpenProcess,
     OpenProcessToken, PROCESS_BASIC_INFORMATION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, ResetEvent, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowThreadProcessId,
@@ -56,12 +56,27 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
-fn process_started(pid: u32) -> Option<u64> {
-    // SAFETY: OpenProcess returns null on failure; handle is closed before returning.
-    let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if proc.is_null() {
-        return None;
+struct HandleGuard(HANDLE);
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: `self.0` is an owned Win32 handle.
+            unsafe { CloseHandle(self.0) };
+        }
     }
+}
+
+struct LocalMemGuard(*mut c_void);
+impl Drop for LocalMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by a Win32 API requiring `LocalFree`.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+}
+
+fn query_process_created(proc: HANDLE) -> Option<u64> {
     let mut created = FILETIME {
         dwLowDateTime: 0,
         dwHighDateTime: 0,
@@ -71,8 +86,6 @@ fn process_started(pid: u32) -> Option<u64> {
     let mut user = created;
     // SAFETY: `proc` is a valid process handle and all FILETIME pointers are valid stack locals.
     let ok = unsafe { GetProcessTimes(proc, &mut created, &mut exit, &mut kernel, &mut user) };
-    // SAFETY: `proc` is a valid handle opened above.
-    unsafe { CloseHandle(proc) };
     if ok != 0 {
         Some(filetime_to_u64(created))
     } else {
@@ -80,20 +93,13 @@ fn process_started(pid: u32) -> Option<u64> {
     }
 }
 
-fn image_path(pid: u32) -> Option<String> {
-    // SAFETY: OpenProcess returns null on failure; handle is closed before returning.
-    let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if proc.is_null() {
-        return None;
-    }
-    let mut buf = vec![0u16; 1024];
+fn query_process_image(proc: HANDLE) -> Option<String> {
+    let mut buf = [0u16; 1024];
     let mut size = buf.len() as u32;
     // SAFETY: `proc` is valid and `buf` has capacity `size` UTF-16 code units.
     let ok = unsafe {
         QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut size)
     };
-    // SAFETY: `proc` is a valid handle opened above.
-    unsafe { CloseHandle(proc) };
     if ok != 0 {
         Some(String::from_utf16_lossy(&buf[..size as usize]))
     } else {
@@ -101,22 +107,17 @@ fn image_path(pid: u32) -> Option<String> {
     }
 }
 
-fn is_explorer(pid: u32) -> bool {
-    image_path(pid)
-        .and_then(|p| {
-            Path::new(&p)
-                .file_stem()
-                .map(|s| s.to_string_lossy().eq_ignore_ascii_case("explorer"))
-        })
-        .unwrap_or(false)
-}
-
-fn parent_pid(pid: u32) -> Option<u32> {
-    // SAFETY: OpenProcess returns null on failure; handle is closed before returning.
+fn image_path(pid: u32) -> Option<String> {
+    // SAFETY: OpenProcess returns null on failure; wrapped immediately in `HandleGuard`.
     let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if proc.is_null() {
         return None;
     }
+    let guard = HandleGuard(proc);
+    query_process_image(guard.0)
+}
+
+fn query_parent_pid(proc: HANDLE) -> Option<u32> {
     // SAFETY: PROCESS_BASIC_INFORMATION is a plain C struct of integers/pointers where all-zero is valid.
     let mut info: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     let mut ret_len = 0u32;
@@ -130,59 +131,96 @@ fn parent_pid(pid: u32) -> Option<u32> {
             &mut ret_len,
         )
     };
-    // SAFETY: `proc` is a valid handle opened above.
-    unsafe { CloseHandle(proc) };
     if status != 0 {
         return None;
     }
     let parent = info.InheritedFromUniqueProcessId as u32;
-    if parent == 0 {
-        return None;
+    (parent != 0).then_some(parent)
+}
+
+fn collect_ancestor_pids() -> Vec<u32> {
+    let mut ancestors = Vec::with_capacity(MAX_DEPTH);
+    // SAFETY: GetCurrentProcessId has no preconditions.
+    let mut cur_pid = unsafe { GetCurrentProcessId() };
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle.
+    let mut cur_born = query_process_created(unsafe { GetCurrentProcess() });
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle.
+    let mut next_parent = query_parent_pid(unsafe { GetCurrentProcess() });
+
+    for _ in 0..MAX_DEPTH {
+        let Some(parent) = next_parent else {
+            break;
+        };
+        if parent == cur_pid {
+            break;
+        }
+        // SAFETY: Opening parent once to read creation time, image path, and grandparent PID.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, parent) };
+        if raw.is_null() {
+            break;
+        }
+        let guard = HandleGuard(raw);
+        let Some(parent_born) = query_process_created(guard.0) else {
+            break;
+        };
+        if let Some(child_born) = cur_born
+            && parent_born > child_born
+        {
+            break;
+        }
+        if let Some(path) = query_process_image(guard.0)
+            && Path::new(&path)
+                .file_stem()
+                .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("explorer"))
+        {
+            break;
+        }
+        ancestors.push(parent);
+        cur_pid = parent;
+        cur_born = Some(parent_born);
+        next_parent = query_parent_pid(guard.0);
     }
-    let born = process_started(parent)?;
-    let child = process_started(pid)?;
-    if born <= child { Some(parent) } else { None }
+    ancestors
 }
 
-struct EnumState {
-    target_pid: u32,
-    found: HWND,
+struct AncestorEnumState<'a> {
+    ancestors: &'a [u32],
+    best_depth: usize,
+    found: Option<HostWindow>,
 }
 
-// SAFETY: Called synchronously by Win32 EnumWindows with `lparam` pointing to `EnumState`.
-unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: isize) -> i32 {
-    // SAFETY: `lparam` points to a live `EnumState` on the caller's stack for the duration of `EnumWindows`.
-    let state = unsafe { &mut *(lparam as *mut EnumState) };
+// SAFETY: Called synchronously by Win32 EnumWindows with `lparam` pointing to `AncestorEnumState`.
+unsafe extern "system" fn enum_ancestors_cb(hwnd: HWND, lparam: isize) -> i32 {
+    // SAFETY: `lparam` points to a live `AncestorEnumState` on the caller's stack during `EnumWindows`.
+    let state = unsafe { &mut *(lparam as *mut AncestorEnumState<'_>) };
     let mut owner = 0u32;
     // SAFETY: Win32 window query functions accept any HWND safely.
     unsafe {
-        if GetWindowThreadProcessId(hwnd, &mut owner) == 0
-            || owner != state.target_pid
-            || IsWindowVisible(hwnd) == 0
+        if GetWindowThreadProcessId(hwnd, &mut owner) == 0 {
+            return 1;
+        }
+    }
+    let Some(depth) = state.ancestors.iter().position(|&p| p == owner) else {
+        return 1;
+    };
+    if depth >= state.best_depth {
+        return 1;
+    }
+    // SAFETY: Win32 window query functions accept any HWND safely.
+    unsafe {
+        if IsWindowVisible(hwnd) == 0
             || !GetWindow(hwnd, GW_OWNER).is_null()
             || (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW as i32) != 0
         {
             return 1;
         }
     }
-    state.found = hwnd;
-    0
-}
-
-fn top_window(pid: u32) -> Option<HWND> {
-    let mut state = EnumState {
-        target_pid: pid,
-        found: null_mut(),
-    };
-    // SAFETY: `enum_windows_cb` only mutates `state` synchronously during `EnumWindows`.
-    unsafe {
-        EnumWindows(Some(enum_windows_cb), (&raw mut state) as isize);
-    }
-    if state.found.is_null() {
-        None
-    } else {
-        Some(state.found)
-    }
+    state.best_depth = depth;
+    state.found = Some(HostWindow {
+        handle: hwnd as isize as i64,
+        pid: owner as i32,
+    });
+    if depth == 0 { 0 } else { 1 }
 }
 
 // SAFETY: Called synchronously by Win32 `EnumWindows` with `lparam` pointing to `Option<HostWindow>`.
@@ -215,23 +253,51 @@ unsafe extern "system" fn enum_vscode_cb(hwnd: HWND, lparam: isize) -> i32 {
     1
 }
 
+// SAFETY: Called synchronously by Win32 `EnumWindows` with `lparam` pointing to `Option<HostWindow>`.
+unsafe extern "system" fn enum_antigravity_cb(hwnd: HWND, lparam: isize) -> i32 {
+    // SAFETY: `lparam` points to a live stack local during `EnumWindows`.
+    let out = unsafe { &mut *(lparam as *mut Option<HostWindow>) };
+    let mut owner = 0u32;
+    // SAFETY: Win32 window query functions accept any HWND safely.
+    unsafe {
+        if GetWindowThreadProcessId(hwnd, &mut owner) == 0
+            || owner == 0
+            || IsWindowVisible(hwnd) == 0
+            || !GetWindow(hwnd, GW_OWNER).is_null()
+            || (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW as i32) != 0
+        {
+            return 1;
+        }
+    }
+    if let Some(path) = image_path(owner)
+        && let Some(name) = Path::new(&path).file_name().and_then(|n| n.to_str())
+        && (name.eq_ignore_ascii_case("Antigravity IDE.exe")
+            || name.eq_ignore_ascii_case("Antigravity.exe"))
+    {
+        *out = Some(HostWindow {
+            handle: hwnd as isize as i64,
+            pid: owner as i32,
+        });
+        return 0;
+    }
+    1
+}
+
 impl HostWindow {
     pub fn find() -> Option<Self> {
-        // SAFETY: GetCurrentProcessId has no preconditions.
-        let mut pid = unsafe { GetCurrentProcessId() };
-        for _ in 0..MAX_DEPTH {
-            let Some(parent) = parent_pid(pid) else {
-                break;
+        let ancestors = collect_ancestor_pids();
+        if !ancestors.is_empty() {
+            let mut state = AncestorEnumState {
+                ancestors: &ancestors,
+                best_depth: usize::MAX,
+                found: None,
             };
-            if parent == pid || is_explorer(parent) {
-                break;
+            // SAFETY: Single `EnumWindows` pass across all ancestor PIDs; `state` lives on stack.
+            unsafe {
+                EnumWindows(Some(enum_ancestors_cb), (&raw mut state) as isize);
             }
-            pid = parent;
-            if let Some(hwnd) = top_window(pid) {
-                return Some(Self {
-                    handle: hwnd as isize as i64,
-                    pid: pid as i32,
-                });
+            if let Some(hw) = state.found {
+                return Some(hw);
             }
         }
         // SAFETY: GetConsoleWindow and window queries are safe Win32 calls.
@@ -259,11 +325,24 @@ impl HostWindow {
         found
     }
 
+    pub fn find_antigravity() -> Option<Self> {
+        let mut found: Option<Self> = None;
+        // SAFETY: `enum_antigravity_cb` only mutates `found` synchronously during `EnumWindows`.
+        unsafe {
+            EnumWindows(Some(enum_antigravity_cb), (&raw mut found) as isize);
+        }
+        found
+    }
+
     pub fn app_name(self) -> Option<String> {
         let path = image_path(self.pid as u32)?;
         let exe = Path::new(&path).file_stem()?.to_string_lossy();
         if exe.eq_ignore_ascii_case("conhost") || exe.eq_ignore_ascii_case("OpenConsole") {
             return None;
+        }
+        // Fast-path common agent hosts to avoid disk-reading PE version info on every hook call.
+        if let Some(known) = known_host_display_name(&exe) {
+            return Some(known.to_string());
         }
         let wide_path = to_wide(&path);
         let mut dummy = 0u32;
@@ -328,45 +407,74 @@ impl HostWindow {
     }
 }
 
+fn known_host_display_name(exe: &str) -> Option<&'static str> {
+    if exe.eq_ignore_ascii_case("Code") {
+        Some("Visual Studio Code")
+    } else if exe.eq_ignore_ascii_case("Code - Insiders") {
+        Some("Visual Studio Code - Insiders")
+    } else if exe.eq_ignore_ascii_case("Cursor") {
+        Some("Cursor")
+    } else if exe.eq_ignore_ascii_case("Antigravity IDE") || exe.eq_ignore_ascii_case("Antigravity")
+    {
+        Some("Antigravity")
+    } else if exe.eq_ignore_ascii_case("agy") {
+        Some("Antigravity CLI")
+    } else if exe.eq_ignore_ascii_case("WindowsTerminal") {
+        Some("Windows Terminal")
+    } else if exe.eq_ignore_ascii_case("wezterm-gui") {
+        Some("WezTerm")
+    } else if exe.eq_ignore_ascii_case("alacritty") {
+        Some("Alacritty")
+    } else if exe.eq_ignore_ascii_case("mintty") {
+        Some("Git Bash")
+    } else if exe.eq_ignore_ascii_case("pwsh") {
+        Some("PowerShell")
+    } else if exe.eq_ignore_ascii_case("powershell") {
+        Some("Windows PowerShell")
+    } else if exe.eq_ignore_ascii_case("cmd") {
+        Some("Command Prompt")
+    } else {
+        None
+    }
+}
+
 fn current_user_sid_bytes() -> Option<(Vec<u8>, String)> {
     let mut token: HANDLE = null_mut();
-    // SAFETY: GetCurrentProcess returns a pseudo-handle; `token` is closed before returning.
+    // SAFETY: GetCurrentProcess returns a pseudo-handle; `token` is wrapped in `HandleGuard`.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return None;
     }
+    let token_guard = HandleGuard(token);
     let mut needed = 0u32;
     // SAFETY: Querying required buffer size for TokenUser.
     unsafe {
-        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+        GetTokenInformation(token_guard.0, TokenUser, null_mut(), 0, &mut needed);
     }
     if needed == 0 {
-        // SAFETY: `token` is valid.
-        unsafe { CloseHandle(token) };
         return None;
     }
     let mut buf = vec![0u8; needed as usize];
     // SAFETY: `buf` has `needed` bytes for `TOKEN_USER`.
     let ok = unsafe {
         GetTokenInformation(
-            token,
+            token_guard.0,
             TokenUser,
             buf.as_mut_ptr().cast(),
             needed,
             &mut needed,
         )
     };
-    // SAFETY: `token` is valid.
-    unsafe { CloseHandle(token) };
     if ok == 0 {
         return None;
     }
     // SAFETY: `buf` contains a valid `TOKEN_USER` populated by `GetTokenInformation`.
     let sid: PSID = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     let mut sid_str_ptr: *mut u16 = null_mut();
-    // SAFETY: `sid` points inside `buf`; `sid_str_ptr` is freed with `LocalFree`.
+    // SAFETY: `sid` points inside `buf`; `sid_str_ptr` is wrapped in `LocalMemGuard`.
     if unsafe { ConvertSidToStringSidW(sid, &mut sid_str_ptr) } == 0 || sid_str_ptr.is_null() {
         return None;
     }
+    let _sid_guard = LocalMemGuard(sid_str_ptr.cast());
     let mut len = 0usize;
     // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
     unsafe {
@@ -377,13 +485,16 @@ fn current_user_sid_bytes() -> Option<(Vec<u8>, String)> {
     // SAFETY: `sid_str_ptr` is valid for `len` UTF-16 code units.
     let sid_slice = unsafe { std::slice::from_raw_parts(sid_str_ptr, len) };
     let sid_string = String::from_utf16_lossy(sid_slice);
-    // SAFETY: `sid_str_ptr` was allocated by `ConvertSidToStringSidW`.
-    unsafe { LocalFree(sid_str_ptr.cast()) };
     Some((buf, sid_string))
 }
 
+#[cfg(test)]
 fn default_pipe_name() -> Option<String> {
     let (_, sid) = current_user_sid_bytes()?;
+    pipe_name_for_sid(&sid)
+}
+
+fn pipe_name_for_sid(sid: &str) -> Option<String> {
     let mut session_id = 0u32;
     // SAFETY: GetCurrentProcessId and ProcessIdToSessionId are safe Win32 calls.
     if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) } == 0 {
@@ -394,26 +505,26 @@ fn default_pipe_name() -> Option<String> {
 
 fn is_mochi_running() -> bool {
     let name = to_wide(SINGLE_INSTANCE_NAME);
-    // SAFETY: `name` is NUL-terminated UTF-16; returned handle is closed immediately.
+    // SAFETY: `name` is NUL-terminated UTF-16; returned handle is wrapped in `HandleGuard`.
     let mutex = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
     if mutex.is_null() {
         false
     } else {
-        // SAFETY: `mutex` is a valid handle opened above.
-        unsafe { CloseHandle(mutex) };
+        let _guard = HandleGuard(mutex);
         true
     }
 }
 
-fn pipe_owned_by_current_user(pipe: HANDLE) -> bool {
-    let Some((user_buf, _)) = current_user_sid_bytes() else {
-        return false;
-    };
+pub fn has_live_pipe() -> bool {
+    std::env::var_os("MOCHI_PIPE").is_some_and(|v| !v.is_empty()) || is_mochi_running()
+}
+
+fn pipe_owned_by_user_buf(pipe: HANDLE, user_buf: &[u8]) -> bool {
     // SAFETY: `user_buf` holds a valid `TOKEN_USER`.
     let current_sid: PSID = unsafe { (*user_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     let mut owner_sid: PSID = null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-    // SAFETY: `pipe` is a valid kernel handle; `sd` is freed with `LocalFree`.
+    // SAFETY: `pipe` is a valid kernel handle; `sd` is wrapped in `LocalMemGuard`.
     let err = unsafe {
         GetSecurityInfo(
             pipe,
@@ -426,30 +537,12 @@ fn pipe_owned_by_current_user(pipe: HANDLE) -> bool {
             &mut sd,
         )
     };
+    let _sd_guard = LocalMemGuard(sd);
     if err != 0 || owner_sid.is_null() {
-        if !sd.is_null() {
-            // SAFETY: `sd` was allocated by `GetSecurityInfo`.
-            unsafe { LocalFree(sd) };
-        }
         return false;
     }
     // SAFETY: Both SIDs are valid pointers.
-    let same = unsafe { EqualSid(owner_sid, current_sid) } != 0;
-    if !sd.is_null() {
-        // SAFETY: `sd` was allocated by `GetSecurityInfo`.
-        unsafe { LocalFree(sd) };
-    }
-    same
-}
-
-struct HandleGuard(HANDLE);
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-            // SAFETY: `self.0` is an owned Win32 handle.
-            unsafe { CloseHandle(self.0) };
-        }
-    }
+    unsafe { EqualSid(owner_sid, current_sid) != 0 }
 }
 
 pub fn send_activity(json: &str, pipe_name: Option<&str>, timeout_ms: u32) -> Option<String> {
@@ -458,9 +551,10 @@ pub fn send_activity(json: &str, pipe_name: Option<&str>, timeout_ms: u32) -> Op
     if effective_pipe.is_none() && !is_mochi_running() {
         return None;
     }
+    let (user_buf, sid_str) = current_user_sid_bytes()?;
     let resolved = match effective_pipe {
         Some(n) => n.to_string(),
-        None => default_pipe_name()?,
+        None => pipe_name_for_sid(&sid_str)?,
     };
     let full_name = to_wide(&format!("\\\\.\\pipe\\{resolved}"));
     let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
@@ -497,30 +591,32 @@ pub fn send_activity(json: &str, pipe_name: Option<&str>, timeout_ms: u32) -> Op
         }
     };
 
-    if !pipe_owned_by_current_user(pipe.0) {
+    if !pipe_owned_by_user_buf(pipe.0, &user_buf) {
         return None;
     }
+
+    // SAFETY: Single reusable manual-reset event shared across overlapped write and read.
+    let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if ev.is_null() {
+        return Some("error: no answer".to_string());
+    }
+    let ev_guard = HandleGuard(ev);
 
     let mut payload = Vec::with_capacity(json.len() + 1);
     payload.extend_from_slice(json.as_bytes());
     payload.push(b'\n');
 
-    if !write_overlapped(pipe.0, &payload, deadline) {
+    if !write_overlapped(pipe.0, ev_guard.0, &payload, deadline) {
         return Some("error: no answer".to_string());
     }
-    // SAFETY: `pipe.0` is a valid pipe handle.
-    unsafe { FlushFileBuffers(pipe.0) };
 
-    read_line_overlapped(pipe.0, 1024, deadline).or_else(|| Some("error: no answer".to_string()))
+    read_line_overlapped(pipe.0, ev_guard.0, 1024, deadline)
+        .or_else(|| Some("error: no answer".to_string()))
 }
 
-fn write_overlapped(pipe: HANDLE, data: &[u8], deadline: Instant) -> bool {
-    // SAFETY: CreateEventW creates an unnamed manual-reset event.
-    let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
-    if ev.is_null() {
-        return false;
-    }
-    let _ev_guard = HandleGuard(ev);
+fn write_overlapped(pipe: HANDLE, ev: HANDLE, data: &[u8], deadline: Instant) -> bool {
+    // SAFETY: Resetting reusable manual-reset event before overlapped WriteFile.
+    unsafe { ResetEvent(ev) };
     // SAFETY: OVERLAPPED is a plain Win32 C struct where all-zero is valid before setting hEvent.
     let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
     ov.hEvent = ev;
@@ -544,6 +640,13 @@ fn write_overlapped(pipe: HANDLE, data: &[u8], deadline: Instant) -> bool {
         let wait_ms = rem.as_millis().min(u128::from(u32::MAX - 1)) as u32;
         // SAFETY: `ev` is a valid event handle.
         if unsafe { WaitForSingleObject(ev, wait_ms) } != WAIT_OBJECT_0 {
+            let mut dummy = 0u32;
+            // SAFETY: Cancel pending overlapped WriteFile and wait synchronously so the kernel
+            // stops referencing stack-local `ov` and `data` before we return.
+            unsafe {
+                let _ = CancelIoEx(pipe, &ov);
+                let _ = GetOverlappedResult(pipe, &ov, &mut dummy, 1);
+            }
             return false;
         }
         // SAFETY: `pipe` and `ov` are valid and I/O completed.
@@ -554,16 +657,12 @@ fn write_overlapped(pipe: HANDLE, data: &[u8], deadline: Instant) -> bool {
     written as usize == data.len()
 }
 
-fn read_line_overlapped(pipe: HANDLE, max: usize, deadline: Instant) -> Option<String> {
-    // SAFETY: CreateEventW creates an unnamed manual-reset event.
-    let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
-    if ev.is_null() {
-        return None;
-    }
-    let _ev_guard = HandleGuard(ev);
+fn read_line_overlapped(pipe: HANDLE, ev: HANDLE, max: usize, deadline: Instant) -> Option<String> {
     let mut buf = vec![0u8; max + 1];
     let mut length = 0usize;
     while length < buf.len() {
+        // SAFETY: Resetting reusable manual-reset event before overlapped ReadFile.
+        unsafe { ResetEvent(ev) };
         // SAFETY: OVERLAPPED is a plain Win32 C struct where all-zero is valid before setting hEvent.
         let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
         ov.hEvent = ev;
@@ -587,6 +686,13 @@ fn read_line_overlapped(pipe: HANDLE, max: usize, deadline: Instant) -> Option<S
             let wait_ms = rem.as_millis().min(u128::from(u32::MAX - 1)) as u32;
             // SAFETY: `ev` is a valid event handle.
             if unsafe { WaitForSingleObject(ev, wait_ms) } != WAIT_OBJECT_0 {
+                let mut dummy = 0u32;
+                // SAFETY: Cancel pending overlapped ReadFile and wait synchronously so the kernel
+                // stops referencing stack-local `ov` and `buf` before we return.
+                unsafe {
+                    let _ = CancelIoEx(pipe, &ov);
+                    let _ = GetOverlappedResult(pipe, &ov, &mut dummy, 1);
+                }
                 return None;
             }
             // SAFETY: `pipe` and `ov` are valid and I/O completed.

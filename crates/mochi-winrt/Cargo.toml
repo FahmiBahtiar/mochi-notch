@@ -9,11 +9,11 @@ description = "Windows OS, WinRT, COM, CoreAudio, DPAPI, WinHTTP, and service la
 
 [dependencies]
 base64 = "0.22"
-chrono = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
-url = "2"
+thiserror = "2"
 
 mochi-activities = { path = "../mochi-activities" }
 mochi-calendar = { path = "../mochi-calendar" }
@@ -28,6 +28,7 @@ mochi-presence = { path = "../mochi-presence" }
 mochi-shelf = { path = "../mochi-shelf" }
 mochi-spring = { path = "../mochi-spring" }
 mochi-store = { path = "../mochi-store" }
+mochi-system = { path = "../mochi-system" }
 mochi-tasks = { path = "../mochi-tasks" }
 mochi-updates = { path = "../mochi-updates" }
 mochi-water = { path = "../mochi-water" }
@@ -38,40 +39,48 @@ version = "0.62.2"
 features = [
     "ApplicationModel",
     "Devices_Geolocation",
+    "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
     "Media_Control",
     "Networking_Connectivity",
     "Storage_Streams",
-    "System_Power",
     "UI_Notifications",
     "UI_Notifications_Management",
+    "Win32_Devices_Display",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
-    "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_Media_Multimedia",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
     "Win32_Networking_WinHttp",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
-    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Performance",
     "Win32_System_Pipes",
     "Win32_System_Power",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_Shutdown",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
@@ -87,9 +96,6 @@ features = [
 
 [dependencies.windows-core]
 version = "0.62.2"
-
-[dependencies.windows-implement]
-version = "0.60.2"
 
 [lints]
 workspace = true

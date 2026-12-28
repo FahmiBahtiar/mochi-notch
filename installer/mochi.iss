@@ -2,7 +2,7 @@
 ; Per-user install, no admin rights required.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "1.0.0"
 #endif
 #ifndef PublishDir
   #define PublishDir "..\publish"
@@ -79,9 +79,9 @@ Filename: "{app}\Mochi.exe"; Description: "{cm:LaunchProgram,Mochi}"; Flags: now
 Filename: "{app}\Mochi.exe"; Flags: nowait; Check: IsUpdate
 
 [UninstallRun]
-; Remove Mochi's hooks from Claude Code, Cursor and Codex before stopping Mochi.
+; Remove Mochi's hooks from Copilot, Claude Code, Cursor, Codex, and Antigravity before stopping Mochi.
 Filename: "{app}\Mochi.exe"; Parameters: "--remove-agent-hooks"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAgentHooks"
-Filename: "{sys}\taskkill.exe"; Parameters: "/IM Mochi.exe /F"; Flags: runhidden; RunOnceId: "StopMochi"
+Filename: "{sys}\taskkill.exe"; Parameters: "/IM Mochi.exe /F"; Flags: runhidden waituntilterminated; RunOnceId: "StopMochi"
 
 ; Note: %LOCALAPPDATA%\Mochi (tasks, water log, shelf, lyrics cache) is kept on uninstall on purpose.
 

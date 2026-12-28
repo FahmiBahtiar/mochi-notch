@@ -267,11 +267,6 @@ impl NotchApp {
         added
     }
 
-    pub fn add_shelf_paths(&mut self, paths: &[String], factories: Option<&D2dFactories>) -> usize {
-        let entries = Self::prepare_shelf_entries(paths, factories);
-        self.insert_shelf_entries(entries)
-    }
-
     pub fn remove_shelf_item(&mut self, idx: usize) {
         if idx < self.shelf_items.len() {
             self.shelf_items.remove(idx);

@@ -1,0 +1,10 @@
+Save as %USERPROFILE%\.gemini\config\hooks.json (merge with what's there, or .agents\hooks.json in a workspace):
+{
+  "mochi": {
+    "SessionStart":  [{ "type": "command", "command": "mochi-cli hook antigravity", "timeout": 5 }],
+    "PreInvocation": [{ "type": "command", "command": "mochi-cli hook antigravity", "timeout": 5 }],
+    "PreToolUse":    [{ "matcher": "*", "hooks": [{ "type": "command", "command": "mochi-cli hook antigravity", "timeout": 5 }] }],
+    "PostToolUse":   [{ "matcher": "*", "hooks": [{ "type": "command", "command": "mochi-cli hook antigravity", "timeout": 5 }] }],
+    "Stop":          [{ "type": "command", "command": "mochi-cli hook antigravity", "timeout": 5 }]
+  }
+}

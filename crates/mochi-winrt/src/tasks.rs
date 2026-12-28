@@ -4,6 +4,7 @@ use chrono::NaiveDateTime;
 use serde_json::Value;
 
 use crate::calendar::parse_iso_naive;
+use crate::error::GoogleError;
 use crate::google::GoogleAuth;
 use crate::http::url_encode;
 
@@ -21,7 +22,7 @@ pub struct RemoteTask {
     pub due_date: Option<NaiveDateTime>,
 }
 
-pub fn fetch_google_task_lists(auth: &Mutex<GoogleAuth>) -> Result<Vec<TaskListInfo>, String> {
+pub fn fetch_google_task_lists(auth: &Mutex<GoogleAuth>) -> Result<Vec<TaskListInfo>, GoogleError> {
     let resp = GoogleAuth::send_api_shared(
         auth,
         "GET",
@@ -29,9 +30,9 @@ pub fn fetch_google_task_lists(auth: &Mutex<GoogleAuth>) -> Result<Vec<TaskListI
         None,
     )?;
     if !(200..300).contains(&resp.status) {
-        return Err(format!("HTTP {}", resp.status));
+        return Err(GoogleError::Message(format!("HTTP {}", resp.status)));
     }
-    let doc: Value = serde_json::from_str(&resp.body).map_err(|e| e.to_string())?;
+    let doc: Value = serde_json::from_str(&resp.body)?;
     let mut lists = Vec::new();
     if let Some(items) = doc.get("items").and_then(Value::as_array) {
         for item in items {
@@ -52,16 +53,16 @@ pub fn fetch_google_task_lists(auth: &Mutex<GoogleAuth>) -> Result<Vec<TaskListI
 pub fn fetch_google_tasks(
     auth: &Mutex<GoogleAuth>,
     list_id: &str,
-) -> Result<Vec<RemoteTask>, String> {
+) -> Result<Vec<RemoteTask>, GoogleError> {
     let url = format!(
         "https://tasks.googleapis.com/tasks/v1/lists/{}/tasks?showCompleted=true&showHidden=true&maxResults=100",
         url_encode(list_id)
     );
     let resp = GoogleAuth::send_api_shared(auth, "GET", &url, None)?;
     if !(200..300).contains(&resp.status) {
-        return Err(format!("HTTP {}", resp.status));
+        return Err(GoogleError::Message(format!("HTTP {}", resp.status)));
     }
-    let doc: Value = serde_json::from_str(&resp.body).map_err(|e| e.to_string())?;
+    let doc: Value = serde_json::from_str(&resp.body)?;
     let mut out = Vec::new();
     if let Some(items) = doc.get("items").and_then(Value::as_array) {
         for item in items {

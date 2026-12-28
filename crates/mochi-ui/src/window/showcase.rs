@@ -132,7 +132,10 @@ pub(super) fn run_showcase_shots(app: &mut NotchApp, factories: &D2dFactories, d
         app.set_expanded(false, Some(factories));
 
         // 4. closed-media & open-media
-        let cover_bytes = std::fs::read(dir.join("cover.png")).ok();
+        app.store.data.settings.use_artwork_accent = true;
+        let cover_bytes = std::fs::read(dir.join("cover.png"))
+            .ok()
+            .map(std::sync::Arc::from);
         let media = mochi_winrt::media::MediaState {
             title: showcase.track.title.clone(),
             artist: showcase.track.artist.clone(),
@@ -154,6 +157,74 @@ pub(super) fn run_showcase_shots(app: &mut NotchApp, factories: &D2dFactories, d
         snap_shot(app, "open-media")?;
 
         // 5. open-focus, open-water, open-tasks, open-shelf
+        let today = now.date();
+        for (offset, mins) in [
+            (6, 75),
+            (5, 100),
+            (4, 120),
+            (3, 90),
+            (2, 110),
+            (1, 80),
+            (0, 50),
+        ] {
+            let d = today - chrono::Duration::days(offset);
+            app.store
+                .data
+                .focus
+                .days
+                .insert(d.format("%Y-%m-%d").to_string(), mins);
+        }
+        for (offset, ml) in [
+            (6, 1500),
+            (5, 2000),
+            (4, 1750),
+            (3, 2000),
+            (2, 1500),
+            (1, 1750),
+            (0, 1250),
+        ] {
+            let d = today - chrono::Duration::days(offset);
+            app.store
+                .data
+                .water
+                .days
+                .insert(d.format("%Y-%m-%d").to_string(), ml);
+        }
+        let due_soon = (now + chrono::Duration::minutes(45))
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        app.store.data.tasks = vec![
+            mochi_winrt::paths::TaskData {
+                id: "showcase-t1".to_string(),
+                text: "Ship Mochi v1.0 release".to_string(),
+                done: false,
+                due: Some(due_soon),
+                due_all_day: false,
+                reminded: false,
+                google_id: None,
+                dirty: false,
+            },
+            mochi_winrt::paths::TaskData {
+                id: "showcase-t2".to_string(),
+                text: "Verify Antigravity hooks".to_string(),
+                done: false,
+                due: None,
+                due_all_day: false,
+                reminded: false,
+                google_id: None,
+                dirty: false,
+            },
+            mochi_winrt::paths::TaskData {
+                id: "showcase-t3".to_string(),
+                text: "Benchmark DirectComposition".to_string(),
+                done: true,
+                due: None,
+                due_all_day: false,
+                reminded: false,
+                google_id: None,
+                dirty: false,
+            },
+        ];
         app.focus.start();
         app.show_page("focus", 300, Some(factories));
         snap_shot(app, "open-focus")?;
@@ -165,26 +236,36 @@ pub(super) fn run_showcase_shots(app: &mut NotchApp, factories: &D2dFactories, d
         snap_shot(app, "open-shelf")?;
 
         app.win_notif_access = mochi_winrt::notifications::NotificationAccess::Allowed;
-        app.push_notification(
-            Some(101),
-            "WhatsApp".to_string(),
-            Glyphs::BELL.to_string(),
-            "Alex".to_string(),
-            "Meeting starts in 5 minutes".to_string(),
-            now,
-            false,
-            true,
-        );
-        app.push_notification(
-            None,
-            "GitHub Copilot".to_string(),
-            "mark:copilot".to_string(),
-            "Visual Studio Code · mochi".to_string(),
-            "Build succeeded".to_string(),
-            now - chrono::Duration::minutes(3),
-            false,
-            false,
-        );
+        app.push_notification(mochi_winrt::mochi_notifications::port::NewNotification {
+            win_id: Some(101),
+            source: "WhatsApp".to_string(),
+            glyph: Glyphs::BELL.to_string(),
+            title: "Alex".to_string(),
+            body: "Meeting starts in 5 minutes".to_string(),
+            at: now,
+            warning: false,
+            unread: true,
+        });
+        app.push_notification(mochi_winrt::mochi_notifications::port::NewNotification {
+            win_id: None,
+            source: "Antigravity".to_string(),
+            glyph: "mark:antigravity".to_string(),
+            title: "Antigravity · mochi".to_string(),
+            body: "All 38 CLI tests passed".to_string(),
+            at: now - chrono::Duration::minutes(1),
+            warning: false,
+            unread: true,
+        });
+        app.push_notification(mochi_winrt::mochi_notifications::port::NewNotification {
+            win_id: None,
+            source: "GitHub Copilot".to_string(),
+            glyph: "mark:copilot".to_string(),
+            title: "Visual Studio Code · mochi".to_string(),
+            body: "Build succeeded".to_string(),
+            at: now - chrono::Duration::minutes(3),
+            warning: false,
+            unread: false,
+        });
         app.show_page("notifications", 300, Some(factories));
         snap_shot(app, "open-notifications")?;
         app.notifications.clear();
@@ -294,6 +375,49 @@ pub(super) fn run_showcase_shots(app: &mut NotchApp, factories: &D2dFactories, d
         snap_shot(app, "open-pray")?;
         app.store.data.settings.pray_place = None;
 
+        // 5f. open-action & open-system
+        app.quick_actions = mochi_winrt::mochi_system::actions::QuickActionsSnapshot {
+            master_volume: 0.68,
+            master_muted: false,
+            mic_muted: false,
+            audio_outputs: vec![
+                mochi_winrt::mochi_system::actions::AudioEndpointInfo {
+                    id: "spk".to_string(),
+                    name: "Speakers (Realtek Audio)".to_string(),
+                    is_headphones: false,
+                    is_default: true,
+                },
+                mochi_winrt::mochi_system::actions::AudioEndpointInfo {
+                    id: "hp".to_string(),
+                    name: "Headphones".to_string(),
+                    is_headphones: true,
+                    is_default: false,
+                },
+            ],
+            active_output_name: "Speakers (Realtek Audio)".to_string(),
+            active_output_headphones: false,
+            brightness: Some(75),
+            brightness_source: mochi_winrt::mochi_system::actions::BrightnessSource::Wmi,
+            wifi: mochi_winrt::mochi_system::actions::ToggleState::On,
+            wifi_ssid: Some("Studio-5G".to_string()),
+            wifi_signal_pct: Some(92),
+            bluetooth: mochi_winrt::mochi_system::actions::ToggleState::On,
+            keep_awake: true,
+            dark_mode: true,
+            power_plan: mochi_winrt::mochi_system::actions::PowerPlan::Balanced,
+            power_plan_supported: true,
+        };
+        app.show_page("action", 300, Some(factories));
+        snap_shot(app, "open-action")?;
+
+        let mut sys_snap = mochi_winrt::sysinfo::probe_snapshot_once();
+        for pct in [22.0_f32, 28.0, 35.0, 31.0, 42.0, 38.0] {
+            sys_snap.cpu.usage_pct = pct;
+            app.apply_system_snapshot(sys_snap.clone());
+        }
+        app.show_page("system", 300, Some(factories));
+        snap_shot(app, "open-system")?;
+
         // 6. closed-focus
         app.calendar_events = events
             .into_iter()
@@ -330,9 +454,17 @@ pub(super) fn run_showcase_shots(app: &mut NotchApp, factories: &D2dFactories, d
         app.show_page("media", 300, Some(factories));
         snap_shot(app, "open-activity")?;
 
-        // 9. closed-agent-alert & closed-agent & open-copilot
+        // 9. closed-antigravity, closed-copilot, open-copilot (with Antigravity + Copilot) & closed-agent-alert
         app.set_expanded(false, Some(factories));
         app.handle_activity(r#"{"op":"end","id":"showcase"}"#, Some(factories));
+        app.handle_activity(
+            r#"{"op":"set","id":"showcase-antigravity","title":"Antigravity · mochi","text":"Using run_command","icon":"antigravity","state":"running","phrase":"working","window":{"handle":2,"pid":2}}"#,
+            Some(factories),
+        );
+        app.agent_pulse_phase = 1.1;
+        app.hide_hud(Some(factories));
+        snap_shot(app, "closed-antigravity")?;
+
         app.handle_activity(
             r#"{"op":"set","id":"showcase-copilot","title":"Visual Studio Code · mochi","text":"Using run_in_terminal","icon":"copilot","state":"running","phrase":"working","window":{"handle":1,"pid":1}}"#,
             Some(factories),
@@ -344,6 +476,10 @@ pub(super) fn run_showcase_shots(app: &mut NotchApp, factories: &D2dFactories, d
         app.show_page("media", 300, Some(factories));
         snap_shot(app, "open-copilot")?;
         app.set_expanded(false, Some(factories));
+        app.handle_activity(
+            r#"{"op":"end","id":"showcase-antigravity"}"#,
+            Some(factories),
+        );
         app.handle_activity(r#"{"op":"end","id":"showcase-copilot"}"#, Some(factories));
         app.handle_activity(
             r#"{"op":"set","id":"showcase-agent","title":"Windows Terminal · mochi","icon":"claude","state":"done","phrase":"done"}"#,
@@ -365,13 +501,13 @@ pub(super) fn run_showcase_shots(app: &mut NotchApp, factories: &D2dFactories, d
                     at: now - chrono::Duration::minutes(35),
                 },
                 AwayItem {
-                    glyph: "mark:claude".to_string(),
-                    text: format!("Windows Terminal · mochi · {}", s.activity_done),
+                    glyph: "mark:antigravity".to_string(),
+                    text: format!("Antigravity · mochi · {}", s.activity_done),
                     at: now - chrono::Duration::minutes(21),
                 },
                 AwayItem {
                     glyph: Glyphs::WATER.to_string(),
-                    text: format!("{} · 750/2000 ml", s.water_reminder),
+                    text: format!("{} · 1250/2000 ml", s.water_reminder),
                     at: now - chrono::Duration::minutes(8),
                 },
             ],

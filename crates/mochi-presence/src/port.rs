@@ -43,4 +43,46 @@ mod tests {
         assert_eq!(report.items[0].text, "Standup");
         assert_eq!(report.items[0].at, at);
     }
+
+    #[test]
+    fn empty_away_report_has_zero_duration_and_no_items() {
+        // Arrange & Act
+        let report = AwayReport {
+            duration: Duration::ZERO,
+            items: Vec::new(),
+        };
+
+        // Assert
+        assert_eq!(report.duration, Duration::ZERO);
+        assert!(report.items.is_empty());
+    }
+
+    #[test]
+    fn away_items_preserve_insertion_order() {
+        // Arrange
+        let base = NaiveDate::from_ymd_opt(2026, 11, 24)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap();
+        let report = AwayReport {
+            duration: Duration::from_secs(3600),
+            items: vec![
+                AwayItem {
+                    glyph: "bell".to_string(),
+                    text: "First".to_string(),
+                    at: base,
+                },
+                AwayItem {
+                    glyph: "calendar".to_string(),
+                    text: "Second".to_string(),
+                    at: base + chrono::Duration::minutes(30),
+                },
+            ],
+        };
+
+        // Assert
+        assert_eq!(report.items[0].text, "First");
+        assert_eq!(report.items[1].text, "Second");
+        assert!(report.items[1].at > report.items[0].at);
+    }
 }

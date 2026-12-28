@@ -89,25 +89,25 @@ fn build_icon_res(ico: &[u8]) -> Vec<u8> {
     res
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
-        return;
+        return Ok(());
     }
 
-    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let ico_path = manifest
         .join("../../crates/mochi-ui/assets/mochi.ico")
-        .canonicalize()
-        .expect("locate mochi.ico");
+        .canonicalize()?;
     println!("cargo:rerun-if-changed={}", ico_path.display());
 
-    let ico = fs::read(&ico_path).expect("read mochi.ico");
+    let ico = fs::read(&ico_path)?;
     let res = build_icon_res(&ico);
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let res_path = out_dir.join("mochi_icon.res");
-    fs::write(&res_path, res).expect("write mochi_icon.res");
+    fs::write(&res_path, res)?;
 
     println!("cargo:rustc-link-arg-bin=Mochi={}", res_path.display());
+    Ok(())
 }

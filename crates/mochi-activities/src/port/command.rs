@@ -1,4 +1,4 @@
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::{MAX_TEXT, MAX_TITLE, clean_text};
 
@@ -8,8 +8,20 @@ const MAX_TTL_SECS: i32 = 24 * 3600;
 const PHRASES: &[&str] = &["working", "permission", "waiting", "done", "failed"];
 
 const ICON_NAMES: &[&str] = &[
-    "activity", "code", "build", "download", "upload", "sync", "agent", "bell", "timer", "claude",
-    "cursor", "codex", "copilot",
+    "activity",
+    "code",
+    "build",
+    "download",
+    "upload",
+    "sync",
+    "agent",
+    "bell",
+    "timer",
+    "claude",
+    "cursor",
+    "codex",
+    "copilot",
+    "antigravity",
 ];
 
 fn is_known_icon(name: &str) -> bool {
@@ -90,6 +102,22 @@ fn get_opt_str<'a>(
     }
 }
 
+/// Parses and validates a JSON activity request payload.
+///
+/// # Errors
+///
+/// Returns an error message if the JSON is malformed, nested too deeply, or has invalid fields.
+///
+/// # Examples
+///
+/// ```
+/// use mochi_activities::port::{ActivityOp, ActivityState, parse_activity_request};
+///
+/// let req = parse_activity_request(r#"{"op":"set","id":"build","title":"Cargo","state":"running"}"#).unwrap();
+/// assert_eq!(req.op, ActivityOp::Set);
+/// assert_eq!(req.state, ActivityState::Running);
+/// assert!(parse_activity_request("{bad").is_err());
+/// ```
 pub fn parse_activity_request(json_str: &str) -> Result<ParsedActivityRequest, String> {
     let doc: Value = serde_json::from_str(json_str).map_err(|_| "not valid JSON".to_string())?;
     if json_depth_exceeds(&doc, 0, 4) {
@@ -267,35 +295,67 @@ pub fn build_activity_command(
         return Err("missing the action and the id".to_string());
     }
 
-    let state = match args[0].to_ascii_lowercase().as_str() {
-        "set" => Some("running"),
-        "attention" => Some("attention"),
-        "done" => Some("done"),
-        "fail" | "failed" => Some("failed"),
-        "end" => None,
-        _ => return Err(format!("unknown action \"{}\"", args[0])),
+    let state = if args[0].eq_ignore_ascii_case("set") {
+        Some("running")
+    } else if args[0].eq_ignore_ascii_case("attention") {
+        Some("attention")
+    } else if args[0].eq_ignore_ascii_case("done") {
+        Some("done")
+    } else if args[0].eq_ignore_ascii_case("fail") || args[0].eq_ignore_ascii_case("failed") {
+        Some("failed")
+    } else if args[0].eq_ignore_ascii_case("end") {
+        None
+    } else {
+        return Err(format!("unknown action \"{}\"", args[0]));
     };
 
-    let mut map = Map::new();
-    map.insert(
-        "op".to_string(),
-        Value::String(if state.is_none() { "end" } else { "set" }.to_string()),
-    );
-    map.insert("id".to_string(), Value::String(args[1].clone()));
-
-    if let Some(st) = state {
-        map.insert("state".to_string(), Value::String(st.to_string()));
-        if let (Some(h), Some(p)) = (window_handle, window_pid)
-            && h > 0
-            && p > 0
-            && i32::try_from(p).is_ok()
-        {
-            let mut win = Map::new();
-            win.insert("handle".to_string(), json!(h));
-            win.insert("pid".to_string(), json!(p));
-            map.insert("window".to_string(), Value::Object(win));
-        }
+    #[derive(serde::Serialize)]
+    struct WindowField {
+        handle: i64,
+        pid: i64,
     }
+    #[derive(serde::Serialize)]
+    struct ActivityCmd<'a> {
+        op: &'static str,
+        id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        state: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        window: Option<WindowField>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        icon: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        progress: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ttl: Option<i32>,
+    }
+
+    let window = if state.is_some()
+        && let (Some(h), Some(p)) = (window_handle, window_pid)
+        && h > 0
+        && p > 0
+        && i32::try_from(p).is_ok()
+    {
+        Some(WindowField { handle: h, pid: p })
+    } else {
+        None
+    };
+
+    let mut cmd = ActivityCmd {
+        op: if state.is_none() { "end" } else { "set" },
+        id: &args[1],
+        state,
+        window,
+        title: None,
+        text: None,
+        icon: None,
+        progress: None,
+        ttl: None,
+    };
 
     let mut i = 2;
     while i < args.len() {
@@ -313,10 +373,10 @@ pub fn build_activity_command(
                 {
                     return Err("--title has no visible characters".to_string());
                 }
-                map.insert("title".to_string(), Value::String(value.clone()));
+                cmd.title = Some(value);
             }
             "--text" => {
-                map.insert("text".to_string(), Value::String(value.clone()));
+                cmd.text = Some(value);
             }
             "--icon" => {
                 if !is_known_icon(value) {
@@ -325,13 +385,13 @@ pub fn build_activity_command(
                         ICON_NAMES.join(", ")
                     ));
                 }
-                map.insert("icon".to_string(), Value::String(value.clone()));
+                cmd.icon = Some(value);
             }
             "--progress" => {
                 let Some(progress) = parse_activity_progress(value) else {
                     return Err("--progress takes 0 to 1 (0.4) or a percentage (40%)".to_string());
                 };
-                map.insert("progress".to_string(), json!(progress));
+                cmd.progress = Some(progress);
             }
             "--ttl" => {
                 if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
@@ -345,11 +405,11 @@ pub fn build_activity_command(
                         "--ttl takes {MIN_TTL_SECS} to {MAX_TTL_SECS} seconds"
                     ));
                 }
-                map.insert("ttl".to_string(), json!(seconds));
+                cmd.ttl = Some(seconds);
             }
             _ => return Err(format!("unknown option {option}")),
         }
     }
 
-    serde_json::to_string(&Value::Object(map)).map_err(|e| e.to_string())
+    serde_json::to_string(&cmd).map_err(|e| e.to_string())
 }

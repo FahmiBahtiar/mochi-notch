@@ -3,17 +3,20 @@ use std::rc::Rc;
 use mochi_winrt::paths::AppPaths;
 use mochi_winrt::strings::{Language, fmt1};
 
-use crate::d2d::{FontKind, HAlign, VAlign};
-use crate::render::RectF;
+use crate::d2d::{FontKind, HAlign, RectF, TextStyle, VAlign};
 use crate::theme::{
-    CARD_BG, DIVIDER, SELECTED_FILL, SUBTLE_FILL, TEXT_HINT, TEXT_PLACEHOLDER, TEXT_PRIMARY,
-    TEXT_SECONDARY, WARNING_BRUSH, WINDOW_BG,
+    HAIRLINE, HOVER_FILL, RECESSED_BG, SIGNAL_AMBER, TEXT_HINT, TEXT_PLACEHOLDER, TEXT_PRIMARY,
+    WARNING_BRUSH, WINDOW_BG,
 };
 
 use super::SettingsState;
 use super::actions::SettingAction;
+use super::header::{draw_preview_bento, draw_top_bar, draw_welcome_card};
 use super::sections::{begin_section, draw_lower_sections};
-use super::widgets::{draw_pill_btn_at, draw_pill_row, draw_stepper_row, draw_switch_row};
+use super::widgets::{
+    ROW_SINGLE_H, draw_card_frame, draw_pill_btn_at, draw_pill_row, draw_stepper_row,
+    draw_switch_row, switch_row_height,
+};
 
 pub(super) fn draw_settings(st: &mut SettingsState, w: f32, h: f32) {
     st.hits.clear();
@@ -28,187 +31,30 @@ pub(super) fn draw_settings(st: &mut SettingsState, w: f32, h: f32) {
     let set = &app.store.data.settings;
     let water = &app.store.data.water;
 
-    // Sidebar (190px wide)
-    st.surface.draw_text(
-        &st.factories,
-        "Mochi",
-        34.0,
-        22.0,
-        140.0,
-        28.0,
-        FontKind::Display,
-        20.0,
-        true,
-        TEXT_PRIMARY,
-        HAlign::Left,
-        VAlign::Center,
-        false,
-        false,
-        false,
-        false,
-    );
-    let ver = fmt1(s.settings_version, env!("CARGO_PKG_VERSION"));
-    st.surface.draw_text(
-        &st.factories,
-        &ver,
-        22.0,
-        54.0,
-        156.0,
-        32.0,
-        FontKind::Ui,
-        11.0,
-        false,
-        TEXT_HINT,
-        HAlign::Left,
-        VAlign::Top,
-        false,
-        true,
-        false,
-        false,
-    );
+    // Top Bar (y = 0 .. 56): Brand + Top Pill Navigation Bar
+    let top_h = 56.0_f32;
+    st.view_top = top_h;
+    st.view_bottom = h;
+    draw_top_bar(st, s, w, top_h);
 
-    let nav_titles = [
-        s.settings_general,
-        s.settings_updates,
-        s.settings_media,
-        "Google",
-        s.settings_weather,
-        s.settings_notices,
-        s.settings_activities,
-        s.settings_focus,
-        s.settings_water,
-        "Mochi",
-        s.settings_agents,
-    ];
-    for (i, title) in nav_titles.iter().enumerate() {
-        let ny = 104.0 + (i as f32) * 34.0;
-        let active = st.active_section == i;
-        let hovered = st.hover_action.as_ref() == Some(&SettingAction::Nav(i));
-        if active {
-            st.surface
-                .fill_rounded_rect(18.0, ny, 164.0, 30.0, 8.0, 8.0, SELECTED_FILL);
-        } else if hovered {
-            st.surface
-                .fill_rounded_rect(18.0, ny, 164.0, 30.0, 8.0, 8.0, SUBTLE_FILL);
-        }
-        st.surface.draw_text(
-            &st.factories,
-            title,
-            30.0,
-            ny,
-            140.0,
-            30.0,
-            FontKind::Ui,
-            13.0,
-            false,
-            if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
-            HAlign::Left,
-            VAlign::Center,
-            false,
-            false,
-            true,
-            false,
-        );
-        st.hits.push((
-            RectF {
-                x: 18.0,
-                y: ny,
-                w: 164.0,
-                h: 30.0,
-            },
-            SettingAction::Nav(i),
-        ));
-    }
+    // Scrollable Content Area (x = 24 .. w - 24, y = top_h .. h)
+    let cx = 24.0;
+    let cw = (w - 48.0).max(320.0);
+    st.surface.push_clip(cx, top_h, cw, (h - top_h).max(40.0));
+    let mut y = top_h + 18.0 - st.scroll_y;
 
-    // Content area (x = 202 .. w - 28)
-    let cx = 202.0;
-    let cw = (w - cx - 28.0).max(200.0);
-    st.surface.push_clip(cx, 0.0, cw, h);
-    let mut y = 22.0 - st.scroll_y;
+    draw_preview_bento(st, cx, cw, &mut y);
 
     if st.show_welcome {
-        let card_y = y;
-        let card_h = 260.0;
-        st.surface
-            .fill_rounded_rect(cx, card_y, cw, card_h, 12.0, 12.0, CARD_BG);
-        st.surface.draw_text(
-            &st.factories,
-            s.welcome_title,
-            cx + 18.0,
-            card_y + 14.0,
-            cw - 36.0,
-            24.0,
-            FontKind::Display,
-            18.0,
-            false,
-            TEXT_PRIMARY,
-            HAlign::Left,
-            VAlign::Top,
-            false,
-            false,
-            false,
-            false,
-        );
-        for (ti, tip) in [
-            s.welcome_tip1,
-            s.welcome_tip2,
-            s.welcome_tip3,
-            s.welcome_tip4,
-        ]
-        .iter()
-        .enumerate()
-        {
-            st.surface.draw_text(
-                &st.factories,
-                tip,
-                cx + 18.0,
-                card_y + 44.0 + (ti as f32) * 20.0,
-                cw - 36.0,
-                18.0,
-                FontKind::Ui,
-                13.0,
-                false,
-                TEXT_HINT,
-                HAlign::Left,
-                VAlign::Top,
-                false,
-                false,
-                true,
-                false,
-            );
-        }
-        draw_switch_row(
+        draw_welcome_card(
             st,
-            cx + 18.0,
-            card_y + 130.0,
-            cw - 36.0,
-            s.welcome_water,
-            Some(s.welcome_water_hint),
+            s,
             water.reminders_enabled,
-            SettingAction::ToggleWaterReminders,
-        );
-        st.surface
-            .fill_rect(cx + 18.0, card_y + 180.0, cw - 36.0, 1.0, DIVIDER);
-        draw_switch_row(
-            st,
-            cx + 18.0,
-            card_y + 182.0,
-            cw - 36.0,
-            s.settings_update_check,
-            Some(s.welcome_updates_hint),
             set.update_check_enabled,
-            SettingAction::ToggleUpdateCheck,
+            cx,
+            cw,
+            &mut y,
         );
-        draw_pill_row(
-            st,
-            cx + 18.0,
-            card_y + 226.0,
-            cw - 36.0,
-            s.welcome_google,
-            s.welcome_done,
-            SettingAction::WelcomeDone,
-        );
-        y += card_h + 12.0;
     }
 
     // 0. General
@@ -227,112 +73,102 @@ pub(super) fn draw_settings(st: &mut SettingsState, w: f32, h: f32) {
     };
     let mon_lbl = st.cached_monitor_label.clone();
     let autostart_on = st.cached_autostart;
-    let gen_h = 10.0 * 52.0 + 12.0;
-    st.surface
-        .fill_rounded_rect(cx, y, cw, gen_h, 12.0, 12.0, CARD_BG);
+    let gen_rows = [
+        ROW_SINGLE_H,
+        ROW_SINGLE_H,
+        ROW_SINGLE_H,
+        switch_row_height(st, cw, Some(s.settings_hotkey_hint)),
+        switch_row_height(st, cw, Some(s.settings_jump_hotkey_hint)),
+        switch_row_height(st, cw, Some(s.settings_mic_hotkey_hint)),
+        ROW_SINGLE_H,
+        switch_row_height(st, cw, Some(s.settings_hide_from_capture_hint)),
+        ROW_SINGLE_H,
+        switch_row_height(st, cw, Some(s.settings_calm_motion_hint)),
+    ];
+    let gen_h = draw_card_frame(st, cx, y, cw, &gen_rows, 0.0, false);
     let mut ry = y + 6.0;
     draw_pill_row(
         st,
-        cx + 18.0,
-        ry,
-        cw - 36.0,
+        RectF::new(cx + 18.0, ry, cw - 36.0, gen_rows[0]),
         s.settings_language,
         &lang_lbl,
         SettingAction::CycleLanguage,
     );
-    ry += 52.0;
+    ry += gen_rows[0];
     draw_switch_row(
         st,
-        cx + 18.0,
-        ry,
-        cw - 36.0,
+        RectF::new(cx + 18.0, ry, cw - 36.0, gen_rows[1]),
         s.settings_start_with_windows,
         None,
         autostart_on,
         SettingAction::ToggleAutostart,
     );
-    ry += 52.0;
+    ry += gen_rows[1];
     draw_pill_row(
         st,
-        cx + 18.0,
-        ry,
-        cw - 36.0,
+        RectF::new(cx + 18.0, ry, cw - 36.0, gen_rows[2]),
         s.settings_display,
         &mon_lbl,
         SettingAction::CycleMonitor,
     );
-    ry += 52.0;
+    ry += gen_rows[2];
     draw_switch_row(
         st,
-        cx + 18.0,
-        ry,
-        cw - 36.0,
+        RectF::new(cx + 18.0, ry, cw - 36.0, gen_rows[3]),
         s.settings_hotkey,
         Some(s.settings_hotkey_hint),
         set.hotkey_enabled,
         SettingAction::ToggleHotkey,
     );
-    ry += 52.0;
+    ry += gen_rows[3];
     draw_switch_row(
         st,
-        cx + 18.0,
-        ry,
-        cw - 36.0,
+        RectF::new(cx + 18.0, ry, cw - 36.0, gen_rows[4]),
         s.settings_jump_hotkey,
         Some(s.settings_jump_hotkey_hint),
         set.jump_hotkey_enabled,
         SettingAction::ToggleJumpHotkey,
     );
-    ry += 52.0;
+    ry += gen_rows[4];
     draw_switch_row(
         st,
-        cx + 18.0,
-        ry,
-        cw - 36.0,
+        RectF::new(cx + 18.0, ry, cw - 36.0, gen_rows[5]),
         s.settings_mic_hotkey,
         Some(s.settings_mic_hotkey_hint),
         set.mic_hotkey_enabled,
         SettingAction::ToggleMicHotkey,
     );
-    ry += 52.0;
+    ry += gen_rows[5];
     draw_switch_row(
         st,
-        cx + 18.0,
-        ry,
-        cw - 36.0,
+        RectF::new(cx + 18.0, ry, cw - 36.0, gen_rows[6]),
         s.settings_hide_in_fullscreen,
         None,
         set.hide_in_fullscreen,
         SettingAction::ToggleHideFullscreen,
     );
-    ry += 52.0;
+    ry += gen_rows[6];
     draw_switch_row(
         st,
-        cx + 18.0,
-        ry,
-        cw - 36.0,
+        RectF::new(cx + 18.0, ry, cw - 36.0, gen_rows[7]),
         s.settings_hide_from_capture,
         Some(s.settings_hide_from_capture_hint),
         set.hide_from_capture,
         SettingAction::ToggleHideCapture,
     );
-    ry += 52.0;
+    ry += gen_rows[7];
     draw_stepper_row(
         st,
-        cx + 18.0,
-        ry,
-        cw - 36.0,
+        RectF::new(cx + 18.0, ry, cw - 36.0, gen_rows[8]),
         s.settings_hover_delay,
         &format!("{} ms", set.hover_delay_ms),
         SettingAction::StepHoverDelay(-20),
         SettingAction::StepHoverDelay(20),
     );
-    ry += 52.0;
+    ry += gen_rows[8];
     draw_switch_row(
         st,
-        cx + 18.0,
-        ry,
-        cw - 36.0,
+        RectF::new(cx + 18.0, ry, cw - 36.0, gen_rows[9]),
         s.settings_calm_motion,
         Some(s.settings_calm_motion_hint),
         set.calm_motion,
@@ -342,44 +178,42 @@ pub(super) fn draw_settings(st: &mut SettingsState, w: f32, h: f32) {
 
     // 1. Updates
     begin_section(st, s.settings_updates, cx, cw, &mut y);
-    let upd_h = 168.0
-        + if app.update_available.is_some() {
-            52.0
-        } else {
-            0.0
-        }
-        + if app.update_error.is_some() {
-            28.0
-        } else {
-            0.0
-        };
-    st.surface
-        .fill_rounded_rect(cx, y, cw, upd_h, 12.0, 12.0, CARD_BG);
+    let mut upd_rows = vec![
+        switch_row_height(st, cw, Some(s.settings_update_check_hint)),
+        switch_row_height(st, cw, Some(s.settings_auto_update_hint)),
+        ROW_SINGLE_H,
+    ];
+    if app.update_available.is_some() {
+        upd_rows.push(ROW_SINGLE_H);
+    }
+    let upd_extra = if app.update_error.is_some() {
+        30.0
+    } else {
+        0.0
+    };
+    let upd_h = draw_card_frame(st, cx, y, cw, &upd_rows, upd_extra, false);
+    let mut uy = y + 6.0;
     draw_switch_row(
         st,
-        cx + 18.0,
-        y + 6.0,
-        cw - 36.0,
+        RectF::new(cx + 18.0, uy, cw - 36.0, upd_rows[0]),
         s.settings_update_check,
         Some(s.settings_update_check_hint),
         set.update_check_enabled,
         SettingAction::ToggleUpdateCheck,
     );
+    uy += upd_rows[0];
     draw_switch_row(
         st,
-        cx + 18.0,
-        y + 58.0,
-        cw - 36.0,
+        RectF::new(cx + 18.0, uy, cw - 36.0, upd_rows[1]),
         s.settings_auto_update,
         Some(s.settings_auto_update_hint),
         set.auto_update_enabled,
         SettingAction::ToggleAutoUpdate,
     );
+    uy += upd_rows[1];
     draw_pill_row(
         st,
-        cx + 18.0,
-        y + 110.0,
-        cw - 36.0,
+        RectF::new(cx + 18.0, uy, cw - 36.0, upd_rows[2]),
         &fmt1(s.settings_this_version, env!("CARGO_PKG_VERSION")),
         if app.update_checking {
             s.settings_checking
@@ -388,13 +222,11 @@ pub(super) fn draw_settings(st: &mut SettingsState, w: f32, h: f32) {
         },
         SettingAction::CheckUpdatesNow,
     );
-    let mut err_y = y + 162.0;
+    uy += upd_rows[2];
     if let Some(ref avail) = app.update_available {
         draw_pill_row(
             st,
-            cx + 18.0,
-            y + 162.0,
-            cw - 36.0,
+            RectF::new(cx + 18.0, uy, cw - 36.0, ROW_SINGLE_H),
             &fmt1(s.settings_update_available, avail),
             if app.update_installing {
                 s.settings_updating
@@ -403,39 +235,30 @@ pub(super) fn draw_settings(st: &mut SettingsState, w: f32, h: f32) {
             },
             SettingAction::InstallUpdate,
         );
-        err_y += 52.0;
+        uy += ROW_SINGLE_H;
     }
     if let Some(ref err) = app.update_error {
         st.surface.draw_text(
             &st.factories,
             err,
-            cx + 18.0,
-            err_y,
-            cw - 36.0,
-            24.0,
-            FontKind::Ui,
-            12.0,
-            false,
-            WARNING_BRUSH,
-            HAlign::Left,
-            VAlign::Center,
-            false,
-            false,
-            true,
-            false,
+            RectF::new(cx + 18.0, uy + 2.0, cw - 36.0, 24.0),
+            TextStyle::new(FontKind::Ui, 12.0, WARNING_BRUSH)
+                .align(HAlign::Left, VAlign::Center)
+                .ellipsis(),
         );
     }
     y += upd_h + 8.0;
 
     // 2. Media
     begin_section(st, s.settings_media, cx, cw, &mut y);
-    st.surface
-        .fill_rounded_rect(cx, y, cw, 116.0, 12.0, 12.0, CARD_BG);
+    let media_rows = [
+        switch_row_height(st, cw, Some(s.settings_lyrics_hint)),
+        switch_row_height(st, cw, Some(s.settings_accent_hint)),
+    ];
+    let media_h = draw_card_frame(st, cx, y, cw, &media_rows, 0.0, false);
     draw_switch_row(
         st,
-        cx + 18.0,
-        y + 6.0,
-        cw - 36.0,
+        RectF::new(cx + 18.0, y + 6.0, cw - 36.0, media_rows[0]),
         s.settings_lyrics,
         Some(s.settings_lyrics_hint),
         set.lyrics_enabled,
@@ -443,15 +266,13 @@ pub(super) fn draw_settings(st: &mut SettingsState, w: f32, h: f32) {
     );
     draw_switch_row(
         st,
-        cx + 18.0,
-        y + 58.0,
-        cw - 36.0,
+        RectF::new(cx + 18.0, y + 6.0 + media_rows[0], cw - 36.0, media_rows[1]),
         s.settings_accent,
         Some(s.settings_accent_hint),
         set.use_artwork_accent,
         SettingAction::ToggleAccent,
     );
-    y += 124.0;
+    y += media_h + 8.0;
 
     // 3. Google
     begin_section(st, "Google", cx, cw, &mut y);
@@ -488,87 +309,96 @@ pub(super) fn draw_settings(st: &mut SettingsState, w: f32, h: f32) {
     } else {
         Some((s.google_intro.to_string(), false))
     };
+    let g_rows = [
+        ROW_SINGLE_H,
+        ROW_SINGLE_H,
+        ROW_SINGLE_H,
+        switch_row_height(st, cw, Some(s.settings_next_event_compact_hint)),
+        ROW_SINGLE_H,
+    ];
     let extra_h = if status_line.is_some() { 52.0 } else { 0.0 };
-    let g_h = 272.0 + extra_h;
-    st.surface
-        .fill_rounded_rect(cx, y, cw, g_h, 12.0, 12.0, CARD_BG);
+    let g_h = draw_card_frame(st, cx, y, cw, &g_rows, extra_h, true);
+    let mut gy = y + 6.0;
     draw_pill_row(
         st,
-        cx + 18.0,
-        y + 6.0,
-        cw - 36.0,
+        RectF::new(cx + 18.0, gy, cw - 36.0, g_rows[0]),
         s.google_account,
         g_btn,
         g_act,
     );
-    let cal_btn = if has_cal { "✓" } else { s.settings_allow };
+    gy += g_rows[0];
+    let cal_btn = if has_cal { "Allowed" } else { s.settings_allow };
     draw_pill_row(
         st,
-        cx + 18.0,
-        y + 58.0,
-        cw - 36.0,
+        RectF::new(cx + 18.0, gy, cw - 36.0, g_rows[1]),
         s.settings_calendar,
         cal_btn,
         SettingAction::CalendarAllow,
     );
+    gy += g_rows[1];
     draw_stepper_row(
         st,
-        cx + 18.0,
-        y + 110.0,
-        cw - 36.0,
+        RectF::new(cx + 18.0, gy, cw - 36.0, g_rows[2]),
         s.settings_remind_before,
         &format!("{} min", set.calendar_reminder_minutes),
         SettingAction::StepCalendarReminder(-1),
         SettingAction::StepCalendarReminder(1),
     );
+    gy += g_rows[2];
     draw_switch_row(
         st,
-        cx + 18.0,
-        y + 162.0,
-        cw - 36.0,
+        RectF::new(cx + 18.0, gy, cw - 36.0, g_rows[3]),
         s.settings_next_event_compact,
         Some(s.settings_next_event_compact_hint),
         set.calendar_in_compact,
         SettingAction::ToggleCalendarCompact,
     );
+    gy += g_rows[3];
     draw_switch_row(
         st,
-        cx + 18.0,
-        y + 214.0,
-        cw - 36.0,
+        RectF::new(cx + 18.0, gy, cw - 36.0, g_rows[4]),
         s.settings_tasks,
         None,
         set.tasks_sync_enabled,
         SettingAction::TasksAllowOrToggle,
     );
+    gy += g_rows[4];
     if let Some((msg, is_err)) = status_line {
-        let sy = y + 266.0;
-        let btn_w = if !configured { 144.0 } else { 0.0 };
+        let open_btn_w = if !configured {
+            (st.factories
+                .measure_text(
+                    s.settings_open_data_folder,
+                    200.0,
+                    TextStyle::measure(FontKind::Ui, 12.0),
+                )
+                .0
+                + 28.0)
+                .clamp(96.0, 200.0)
+        } else {
+            0.0
+        };
+        let gap = if !configured { 12.0 } else { 0.0 };
         st.surface.draw_text(
             &st.factories,
             &msg,
-            cx + 18.0,
-            sy,
-            (cw - 36.0 - btn_w - 8.0).max(80.0),
-            44.0,
-            FontKind::Ui,
-            12.0,
-            false,
-            if is_err { WARNING_BRUSH } else { TEXT_HINT },
-            HAlign::Left,
-            VAlign::Center,
-            false,
-            true,
-            false,
-            false,
+            RectF::new(
+                cx + 18.0,
+                gy + 4.0,
+                (cw - 36.0 - open_btn_w - gap).max(80.0),
+                44.0,
+            ),
+            TextStyle::new(
+                FontKind::Ui,
+                12.0,
+                if is_err { WARNING_BRUSH } else { TEXT_HINT },
+            )
+            .align(HAlign::Left, VAlign::Center)
+            .wrap(),
         );
         if !configured {
             draw_pill_btn_at(
                 st,
-                cx + cw - 18.0 - 136.0,
-                sy + 8.0,
-                136.0,
-                28.0,
+                RectF::new(cx + cw - 18.0 - open_btn_w, gy + 12.0, open_btn_w, 28.0),
                 s.settings_open_data_folder,
                 SettingAction::OpenGoogleDataFolder,
             );
@@ -580,42 +410,48 @@ pub(super) fn draw_settings(st: &mut SettingsState, w: f32, h: f32) {
     begin_section(st, s.settings_weather, cx, cw, &mut y);
     let place_lbl = set.weather_place.as_deref().unwrap_or("—");
     let res_h = (app.weather_places.len().min(4) as f32) * 40.0;
-    let w_h = 220.0 + res_h;
-    st.surface
-        .fill_rounded_rect(cx, y, cw, w_h, 12.0, 12.0, CARD_BG);
+    let w_rows = [
+        switch_row_height(st, cw, Some(s.settings_show_weather_hint)),
+        ROW_SINGLE_H,
+        ROW_SINGLE_H + res_h,
+        switch_row_height(st, cw, Some(s.settings_rain_alerts_hint)),
+    ];
+    let w_h = draw_card_frame(st, cx, y, cw, &w_rows, 0.0, false);
+    let mut wy = y + 6.0;
     draw_switch_row(
         st,
-        cx + 18.0,
-        y + 6.0,
-        cw - 36.0,
+        RectF::new(cx + 18.0, wy, cw - 36.0, w_rows[0]),
         s.settings_show_weather,
         Some(s.settings_show_weather_hint),
         set.weather_enabled,
         SettingAction::ToggleWeather,
     );
+    wy += w_rows[0];
     draw_pill_row(
         st,
-        cx + 18.0,
-        y + 58.0,
-        cw - 36.0,
+        RectF::new(cx + 18.0, wy, cw - 36.0, w_rows[1]),
         place_lbl,
         s.settings_use_my_location,
         SettingAction::LocateWeather,
     );
+    wy += w_rows[1];
     let sbx = cx + 18.0;
-    let sby = y + 114.0;
+    let sby = wy + 8.0;
     let sbw = cw - 130.0;
-    st.surface
-        .fill_rounded_rect(sbx, sby, sbw, 32.0, 10.0, 10.0, SUBTLE_FILL);
-    st.hits.push((
-        RectF {
-            x: sbx,
-            y: sby,
-            w: sbw,
-            h: 32.0,
+    let sb_rect = RectF::new(sbx, sby, sbw, 32.0);
+    st.surface.fill_rounded_rect(sb_rect, 16.0, RECESSED_BG);
+    st.surface.draw_rounded_rect(
+        sb_rect,
+        16.0,
+        if st.weather_focused {
+            SIGNAL_AMBER
+        } else {
+            HAIRLINE
         },
-        SettingAction::FocusWeatherSearch,
-    ));
+        1.0,
+        None,
+    );
+    st.hits.push((sb_rect, SettingAction::FocusWeatherSearch));
     let q_txt = if st.weather_query.is_empty() {
         s.settings_city_search
     } else {
@@ -624,31 +460,22 @@ pub(super) fn draw_settings(st: &mut SettingsState, w: f32, h: f32) {
     st.surface.draw_text(
         &st.factories,
         q_txt,
-        sbx + 12.0,
-        sby,
-        sbw - 24.0,
-        32.0,
-        FontKind::Ui,
-        13.0,
-        false,
-        if st.weather_query.is_empty() {
-            TEXT_PLACEHOLDER
-        } else {
-            TEXT_PRIMARY
-        },
-        HAlign::Left,
-        VAlign::Center,
-        false,
-        false,
-        true,
-        false,
+        RectF::new(sbx + 14.0, sby, sbw - 28.0, 32.0),
+        TextStyle::new(
+            FontKind::Ui,
+            13.0,
+            if st.weather_query.is_empty() {
+                TEXT_PLACEHOLDER
+            } else {
+                TEXT_PRIMARY
+            },
+        )
+        .align(HAlign::Left, VAlign::Center)
+        .ellipsis(),
     );
     draw_pill_btn_at(
         st,
-        sbx + sbw + 8.0,
-        sby + 2.0,
-        86.0,
-        28.0,
+        RectF::new(sbx + sbw + 8.0, sby + 2.0, 86.0, 28.0),
         if app.weather_searching {
             s.settings_searching
         } else {
@@ -657,40 +484,26 @@ pub(super) fn draw_settings(st: &mut SettingsState, w: f32, h: f32) {
         SettingAction::SearchWeather,
     );
     for (pi, place) in app.weather_places.iter().take(4).enumerate() {
-        let py = sby + 38.0 + (pi as f32) * 40.0;
+        let py = wy + 46.0 + (pi as f32) * 40.0;
+        let row_rect = RectF::new(sbx, py, cw - 36.0, 36.0);
+        let act = SettingAction::PickWeatherPlace(pi);
+        if st.hover_action.as_ref() == Some(&act) {
+            st.surface.fill_rounded_rect(row_rect, 10.0, HOVER_FILL);
+        }
         st.surface.draw_text(
             &st.factories,
             &format!("{} — {}", place.name, place.detail),
-            sbx + 8.0,
-            py,
-            cw - 52.0,
-            36.0,
-            FontKind::Ui,
-            12.0,
-            false,
-            TEXT_PRIMARY,
-            HAlign::Left,
-            VAlign::Center,
-            false,
-            false,
-            true,
-            false,
+            RectF::new(sbx + 10.0, py, cw - 56.0, 36.0),
+            TextStyle::new(FontKind::Ui, 12.0, TEXT_PRIMARY)
+                .align(HAlign::Left, VAlign::Center)
+                .ellipsis(),
         );
-        st.hits.push((
-            RectF {
-                x: sbx,
-                y: py,
-                w: cw - 36.0,
-                h: 36.0,
-            },
-            SettingAction::PickWeatherPlace(pi),
-        ));
+        st.hits.push((row_rect, act));
     }
+    wy += w_rows[2];
     draw_switch_row(
         st,
-        cx + 18.0,
-        y + 162.0 + res_h,
-        cw - 36.0,
+        RectF::new(cx + 18.0, wy, cw - 36.0, w_rows[3]),
         s.settings_rain_alerts,
         Some(s.settings_rain_alerts_hint),
         set.weather_rain_alerts,
@@ -701,8 +514,11 @@ pub(super) fn draw_settings(st: &mut SettingsState, w: f32, h: f32) {
     draw_lower_sections(st, s, set, water, cx, cw, &mut y);
 
     st.max_scroll = (y + st.scroll_y - h).max(0.0);
-    st.hits.retain_mut(|(r, _)| {
-        let top = r.y.max(0.0);
+    st.hits.retain_mut(|(r, act)| {
+        if matches!(act, SettingAction::Nav(_)) {
+            return true;
+        }
+        let top = r.y.max(top_h);
         let bot = (r.y + r.h).min(h);
         if bot <= top {
             false
@@ -713,4 +529,96 @@ pub(super) fn draw_settings(st: &mut SettingsState, w: f32, h: f32) {
         }
     });
     st.surface.pop_clip();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+
+    use mochi_winrt::agent_setup::AgentStatus;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::HICON;
+
+    use super::*;
+    use crate::d2d::{D2dFactories, D2dSurface};
+    use crate::settings_win::{CachedAgentStatus, CachedGoogleStatus};
+    use crate::state::NotchApp;
+
+    #[test]
+    fn offscreen_d2d_renders_settings_window_top_nav_and_sections() {
+        // SAFETY: Initializing COM STA for WIC factory in unit test.
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+        }
+        let factories = Rc::new(D2dFactories::new().expect("D2D factories"));
+        let surface = D2dSurface::new(&factories, 940, 780, 1.0).expect("D2D surface");
+        let app = Rc::new(RefCell::new(NotchApp::new(None, None, None, None)));
+        let (async_tx, async_rx) = mpsc::sync_channel(4);
+        let mut st = SettingsState {
+            app,
+            factories,
+            surface,
+            hwnd: HWND::default(),
+            scroll_y: 0.0,
+            max_scroll: 0.0,
+            view_top: 56.0,
+            view_bottom: 780.0,
+            show_welcome: true,
+            active_section: 0,
+            section_ys: Vec::new(),
+            weather_query: String::new(),
+            weather_focused: false,
+            hover_action: None,
+            hits: Vec::new(),
+            google_rx: None,
+            google_cancel: None,
+            google_status: None,
+            async_tx,
+            async_rx,
+            cached_google: CachedGoogleStatus::default(),
+            cached_agents: CachedAgentStatus {
+                copilot: AgentStatus::Off,
+                claude: AgentStatus::Off,
+                cursor: AgentStatus::Off,
+                codex: AgentStatus::Off,
+                antigravity: AgentStatus::Off,
+                on_path: false,
+            },
+            cached_autostart: false,
+            cached_monitor_label: "Primary".to_string(),
+            icon_big: HICON::default(),
+            icon_small: HICON::default(),
+            on_changed: Rc::new(|| {}),
+        };
+        assert!(st.surface.begin_draw());
+        draw_settings(&mut st, 940.0, 780.0);
+        st.surface.end_draw();
+        assert_eq!(st.section_ys.len(), 11);
+        assert!(st.max_scroll > 0.0);
+        let nav_hits: Vec<RectF> = st
+            .hits
+            .iter()
+            .filter_map(|(r, a)| matches!(a, SettingAction::Nav(_)).then_some(*r))
+            .collect();
+        assert_eq!(nav_hits.len(), 11);
+        for r in &nav_hits {
+            assert!(r.x >= 140.0 && r.x + r.w <= 940.0 - 24.0 + 0.5);
+        }
+
+        // Narrower window and Indonesian labels must still keep all nav pills inside bounds.
+        st.app.borrow_mut().lang = Language::Id;
+        st.surface.ensure_size(820, 760, 1.0);
+        assert!(st.surface.begin_draw());
+        draw_settings(&mut st, 820.0, 760.0);
+        st.surface.end_draw();
+        for (r, a) in &st.hits {
+            if matches!(a, SettingAction::Nav(_)) {
+                assert!(r.x + r.w <= 820.0 - 24.0 + 0.5);
+            }
+        }
+    }
 }

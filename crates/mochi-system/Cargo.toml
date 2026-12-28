@@ -1,0 +1,11 @@
+[package]
+name = "mochi-system"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure quick-action state models, telemetry ring buffers, and formatters for Mochi"
+
+[lints]
+workspace = true

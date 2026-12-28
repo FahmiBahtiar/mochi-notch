@@ -4,27 +4,21 @@ use windows_numerics::Matrix3x2;
 
 use mochi_winrt::strings::fmt1;
 
-use crate::d2d::{D2dFactories, D2dSurface, FontKind, HAlign, VAlign};
+use crate::d2d::{FontKind, HAlign, TextStyle, VAlign};
 use crate::features::widgets::render::{draw_icon_button, draw_icon_view};
 use crate::state::{BUBBLE_GAP, EAR, HoverTarget, NotchApp};
 use crate::theme::{
-    CLAUDE_ORANGE, COPILOT_BLUE, Color, NOTCH_BLACK, SUBTLE_FILL, TEXT_PLACEHOLDER, TEXT_PRIMARY,
-    TEXT_SECONDARY, WARNING_BRUSH,
+    GLASS_PANEL_BOTTOM, GLASS_PANEL_TOP, GLASS_RIM, HAIRLINE, RECESSED_BG, SIGNAL_AMBER,
+    SURFACE_STEP, TEXT_PLACEHOLDER, TEXT_PRIMARY, TEXT_SECONDARY, WARNING_BRUSH,
 };
 
-use super::{HitMap, RectF};
+use super::{RectF, RenderCtx};
 
-#[expect(clippy::too_many_arguments, reason = "renders expanded activity panel")]
 pub(super) fn draw_activity_panel(
     app: &NotchApp,
-    factories: &D2dFactories,
-    surf: &mut D2dSurface,
-    hits: &mut HitMap,
-    cx: f32,
+    ctx: &mut RenderCtx<'_>,
+    notch_rect: RectF,
     width: f64,
-    notch_x: f32,
-    w: f32,
-    h: f32,
     progress: f64,
     no_shadow: bool,
 ) {
@@ -37,12 +31,13 @@ pub(super) fn draw_activity_panel(
         return;
     }
 
+    let cx = notch_rect.x + notch_rect.w * 0.5;
     let pw = app.panel_width as f32;
     let ph = app.panel_height() as f32;
     let (px, py) = if app.panel_below {
         (
-            notch_x + w / 2.0 - pw / 2.0,
-            (h + BUBBLE_GAP as f32) * panel_shown,
+            notch_rect.x + notch_rect.w / 2.0 - pw / 2.0,
+            (notch_rect.h + BUBBLE_GAP as f32) * panel_shown,
         )
     } else {
         (
@@ -52,222 +47,178 @@ pub(super) fn draw_activity_panel(
         )
     };
     if panel_shown > 0.7 {
-        hits.panel_rect = Some(RectF {
+        ctx.hits.panel_rect = Some(RectF {
             x: px - EAR as f32,
             y: py,
             w: pw + 2.0 * EAR as f32,
             h: ph,
         });
     }
-    surf.push_layer(
-        px - 30.0,
-        py - 10.0,
-        pw + 60.0,
-        ph + 50.0,
+    ctx.surf.push_layer(
+        RectF::new(px - 30.0, py - 10.0, pw + 60.0, ph + 50.0),
         panel_shown,
         None,
         None,
     );
+    let panel_rect = RectF::new(px, py, pw, ph);
     if !no_shadow {
-        surf.draw_soft_shadow(px, py, pw, ph, 20.0, 4.0, 0.4);
+        ctx.surf.draw_soft_shadow(panel_rect, 20.0, 4.0, 0.5);
     }
     if app.panel_below {
-        surf.fill_rounded_rect(px, py, pw, ph, 16.0, 16.0, NOTCH_BLACK);
-    } else if let Some(pgeom) = factories.build_notch_geometry(app.panel_width, f64::from(ph), 16.0)
+        ctx.surf
+            .fill_rounded_rect_gradient(panel_rect, 22.0, GLASS_PANEL_TOP, GLASS_PANEL_BOTTOM);
+        ctx.surf
+            .draw_rounded_rect(panel_rect, 22.0, GLASS_RIM, 1.0, None);
+        ctx.surf.fill_glass_specular_rounded(panel_rect, 22.0, 0.5);
+    } else if let Some(pgeom) =
+        ctx.factories
+            .build_notch_geometry(app.panel_width, f64::from(ph), 22.0)
         && let Ok(g) = pgeom.cast::<ID2D1Geometry>()
     {
-        surf.set_transform(Matrix3x2::translation(px - EAR as f32, py));
-        surf.fill_geometry(&g, NOTCH_BLACK);
-        surf.set_transform(Matrix3x2::identity());
+        ctx.surf
+            .set_transform(Matrix3x2::translation(px - EAR as f32, py));
+        ctx.surf
+            .fill_geometry_gradient(&g, GLASS_PANEL_TOP, GLASS_PANEL_BOTTOM, 0.0, ph);
+        ctx.surf.set_transform(Matrix3x2::identity());
+        ctx.surf.draw_notch_contour(
+            &g,
+            RectF::new(px - EAR as f32, py, pw, ph),
+            EAR as f32,
+            GLASS_RIM,
+            1.0,
+        );
+        // Specular omitted on the sculpted silhouette (see render/mod.rs).
     }
     let rows = app.activities.len().min(4);
     let sx = px + 14.0;
-    let sw = pw - 24.0;
+    let sw = pw - 28.0;
     for i in 0..rows {
         let act = &app.activities[i];
         let ry = py + 8.0 + (i as f32) * 30.0;
+        if i > 0 {
+            ctx.surf.fill_rect(sx, ry, sw, 1.0, HAIRLINE);
+        }
         let fg = if act.warning {
-            WARNING_BRUSH
+            SIGNAL_AMBER
         } else {
             TEXT_PRIMARY
         };
         let is_running = act.state == "Running";
-        if is_running && act.progress.is_none() {
-            let pulse_col = match act.glyph.as_str() {
-                "mark:copilot" => COPILOT_BLUE,
-                "mark:claude" => CLAUDE_ORANGE,
-                _ => app.accent,
-            };
-            let pulse = 0.55 + 0.45 * (app.agent_pulse_phase as f32 * 1.4).sin();
-            surf.fill_radial_glow_opacity(
-                sx + 15.0,
-                ry + 15.0,
-                13.0,
-                13.0,
-                pulse_col.with_alpha(0.28),
-                Color::argb(0, 0, 0, 0),
-                pulse,
-            );
-        }
         draw_icon_view(
-            factories,
-            surf,
+            ctx.factories,
+            ctx.surf,
             &act.glyph,
             act.badge.as_deref(),
-            sx + (30.0 - 13.0) / 2.0,
-            ry + (30.0 - 13.0) / 2.0,
-            13.0,
+            (sx + (26.0 - 14.0) / 2.0, ry + (30.0 - 14.0) / 2.0),
+            14.0,
             fg,
         );
         let mut btn_x = sx + sw - 24.0;
         let mut right_used = 26.0;
+        let dis_rect = RectF::square(btn_x, ry + 3.0, 24.0);
         draw_icon_button(
-            factories,
-            surf,
-            btn_x,
-            ry + 3.0,
-            24.0,
-            "\u{E711}",
+            ctx.factories,
+            ctx.surf,
+            dis_rect,
+            "lucide:x",
             9.5,
             TEXT_SECONDARY,
-            app.hover == HoverTarget::StripDismiss(i),
-            app.pressed == HoverTarget::StripDismiss(i),
+            (
+                app.hover == HoverTarget::StripDismiss(i),
+                app.pressed == HoverTarget::StripDismiss(i),
+            ),
         );
         if panel_shown > 0.7 {
-            hits.push(
-                RectF {
-                    x: btn_x,
-                    y: ry + 3.0,
-                    w: 24.0,
-                    h: 24.0,
-                },
-                HoverTarget::StripDismiss(i),
-            );
+            ctx.hits.push(dis_rect, HoverTarget::StripDismiss(i));
         }
         if act.window.is_some() {
             if is_running {
                 btn_x -= 25.0;
                 right_used += 25.0;
+                let stop_rect = RectF::square(btn_x, ry + 3.0, 24.0);
                 draw_icon_button(
-                    factories,
-                    surf,
-                    btn_x,
-                    ry + 3.0,
-                    24.0,
-                    "\u{E71A}",
+                    ctx.factories,
+                    ctx.surf,
+                    stop_rect,
+                    "lucide:square",
                     9.5,
-                    WARNING_BRUSH.with_alpha(0.9),
-                    app.hover == HoverTarget::StripStop(i),
-                    app.pressed == HoverTarget::StripStop(i),
+                    WARNING_BRUSH,
+                    (
+                        app.hover == HoverTarget::StripStop(i),
+                        app.pressed == HoverTarget::StripStop(i),
+                    ),
                 );
                 if panel_shown > 0.7 {
-                    hits.push(
-                        RectF {
-                            x: btn_x,
-                            y: ry + 3.0,
-                            w: 24.0,
-                            h: 24.0,
-                        },
-                        HoverTarget::StripStop(i),
-                    );
+                    ctx.hits.push(stop_rect, HoverTarget::StripStop(i));
                 }
             }
             if act.icon.eq_ignore_ascii_case("copilot") {
                 btn_x -= 25.0;
                 right_used += 25.0;
+                let chat_rect = RectF::square(btn_x, ry + 3.0, 24.0);
                 draw_icon_button(
-                    factories,
-                    surf,
-                    btn_x,
-                    ry + 3.0,
-                    24.0,
-                    "\u{E8BD}",
+                    ctx.factories,
+                    ctx.surf,
+                    chat_rect,
+                    "lucide:message-square",
                     10.5,
-                    COPILOT_BLUE,
-                    app.hover == HoverTarget::StripChat(i),
-                    app.pressed == HoverTarget::StripChat(i),
+                    TEXT_PRIMARY,
+                    (
+                        app.hover == HoverTarget::StripChat(i),
+                        app.pressed == HoverTarget::StripChat(i),
+                    ),
                 );
                 if panel_shown > 0.7 {
-                    hits.push(
-                        RectF {
-                            x: btn_x,
-                            y: ry + 3.0,
-                            w: 24.0,
-                            h: 24.0,
-                        },
-                        HoverTarget::StripChat(i),
-                    );
+                    ctx.hits.push(chat_rect, HoverTarget::StripChat(i));
                 }
             }
             btn_x -= 25.0;
             right_used += 25.0;
+            let go_rect = RectF::square(btn_x, ry + 3.0, 24.0);
             draw_icon_button(
-                factories,
-                surf,
-                btn_x,
-                ry + 3.0,
-                24.0,
-                "\u{E8A7}",
+                ctx.factories,
+                ctx.surf,
+                go_rect,
+                "lucide:arrow-up-right",
                 10.5,
                 TEXT_SECONDARY,
-                app.hover == HoverTarget::StripGo(i),
-                app.pressed == HoverTarget::StripGo(i),
+                (
+                    app.hover == HoverTarget::StripGo(i),
+                    app.pressed == HoverTarget::StripGo(i),
+                ),
             );
             if panel_shown > 0.7 {
-                hits.push(
-                    RectF {
-                        x: btn_x,
-                        y: ry + 3.0,
-                        w: 24.0,
-                        h: 24.0,
-                    },
-                    HoverTarget::StripGo(i),
-                );
+                ctx.hits.push(go_rect, HoverTarget::StripGo(i));
             }
         }
         if let Some(prog) = act.progress {
             let ptxt = format!("{:.0}%", prog * 100.0);
-            let pw_txt = factories
-                .measure_text(&ptxt, FontKind::Ui, 11.0, false, true, 60.0, false)
+            let pw_txt = ctx
+                .factories
+                .measure_text(
+                    &ptxt,
+                    60.0,
+                    TextStyle::measure(FontKind::Num, 11.0).tabular(),
+                )
                 .0;
-            surf.draw_text(
-                factories,
+            ctx.surf.draw_text(
+                ctx.factories,
                 &ptxt,
-                sx + sw - right_used - pw_txt - 4.0,
-                ry,
-                pw_txt + 4.0,
-                30.0,
-                FontKind::Ui,
-                11.0,
-                false,
-                TEXT_SECONDARY,
-                HAlign::Right,
-                VAlign::Center,
-                true,
-                false,
-                false,
-                false,
+                RectF::new(sx + sw - right_used - pw_txt - 4.0, ry, pw_txt + 4.0, 30.0),
+                TextStyle::new(FontKind::Num, 11.0, TEXT_SECONDARY)
+                    .align(HAlign::Right, VAlign::Center)
+                    .tabular(),
             );
             right_used += pw_txt + 12.0;
         }
-        let line_w = (sw - 30.0 - right_used).max(10.0);
-        surf.draw_text(
-            factories,
+        let line_w = (sw - 28.0 - right_used).max(10.0);
+        ctx.surf.draw_text(
+            ctx.factories,
             &act.line,
-            sx + 30.0,
-            ry,
-            line_w,
-            30.0,
-            FontKind::Ui,
-            12.0,
-            false,
-            fg,
-            HAlign::Left,
-            VAlign::Center,
-            false,
-            false,
-            true,
-            false,
+            RectF::new(sx + 28.0, ry, line_w, 30.0),
+            TextStyle::new(FontKind::Ui, 12.0, fg)
+                .align(HAlign::Left, VAlign::Center)
+                .ellipsis(),
         );
     }
     let mut extra_y = py + 8.0 + (rows as f32) * 30.0;
@@ -276,23 +227,13 @@ pub(super) fn draw_activity_panel(
             app.lang.strings().activity_more,
             &(app.activities.len() - rows).to_string(),
         );
-        surf.draw_text(
-            factories,
+        ctx.surf.draw_text(
+            ctx.factories,
             &more,
-            sx + 30.0,
-            extra_y,
-            sw - 30.0,
-            18.0,
-            FontKind::Ui,
-            11.0,
-            false,
-            TEXT_SECONDARY,
-            HAlign::Left,
-            VAlign::Center,
-            false,
-            false,
-            true,
-            false,
+            RectF::new(sx + 28.0, extra_y, sw - 28.0, 18.0),
+            TextStyle::new(FontKind::Ui, 11.0, TEXT_SECONDARY)
+                .align(HAlign::Left, VAlign::Center)
+                .ellipsis(),
         );
         extra_y += 18.0;
     }
@@ -303,136 +244,102 @@ pub(super) fn draw_activity_panel(
         let send_x = new_x - 28.0;
         let input_w = (send_x - sx - 4.0).max(60.0);
         let border_col = if app.agent_prompt_focused {
-            COPILOT_BLUE.with_alpha(0.75)
+            SIGNAL_AMBER
         } else {
-            Color::argb(0x22, 0xFF, 0xFF, 0xFF)
+            HAIRLINE
         };
-        surf.fill_rounded_rect(sx, bar_y, input_w, bar_h, 14.0, 14.0, SUBTLE_FILL);
-        surf.draw_rounded_rect(sx, bar_y, input_w, bar_h, 14.0, 14.0, border_col, 1.0, None);
+        let bar_rect = RectF::new(sx, bar_y, input_w, bar_h);
+        ctx.surf.fill_rounded_rect(
+            bar_rect,
+            14.0,
+            if app.agent_prompt_focused {
+                RECESSED_BG
+            } else {
+                SURFACE_STEP
+            },
+        );
+        ctx.surf
+            .draw_rounded_rect(bar_rect, 14.0, border_col, 1.0, None);
         draw_icon_view(
-            factories,
-            surf,
+            ctx.factories,
+            ctx.surf,
             "mark:copilot",
             None,
-            sx + 8.0,
-            bar_y + 7.0,
+            (sx + 8.0, bar_y + 7.0),
             14.0,
-            COPILOT_BLUE,
+            TEXT_PRIMARY,
         );
         let txt_x = sx + 27.0;
         let txt_w = (input_w - 35.0).max(20.0);
+        let txt_rect = RectF::new(txt_x, bar_y, txt_w, bar_h);
         if app.agent_prompt_input.is_empty() {
-            surf.draw_text(
-                factories,
+            ctx.surf.draw_text(
+                ctx.factories,
                 "Ask Copilot…",
-                txt_x,
-                bar_y,
-                txt_w,
-                bar_h,
-                FontKind::Ui,
-                11.5,
-                false,
-                TEXT_PLACEHOLDER,
-                HAlign::Left,
-                VAlign::Center,
-                false,
-                false,
-                true,
-                false,
+                txt_rect,
+                TextStyle::new(FontKind::Ui, 11.5, TEXT_PLACEHOLDER)
+                    .align(HAlign::Left, VAlign::Center)
+                    .ellipsis(),
             );
         } else {
-            surf.draw_text(
-                factories,
+            ctx.surf.draw_text(
+                ctx.factories,
                 &app.agent_prompt_input,
-                txt_x,
-                bar_y,
-                txt_w,
-                bar_h,
-                FontKind::Ui,
-                11.5,
-                false,
-                TEXT_PRIMARY,
-                HAlign::Left,
-                VAlign::Center,
-                false,
-                false,
-                true,
-                false,
+                txt_rect,
+                TextStyle::new(FontKind::Ui, 11.5, TEXT_PRIMARY)
+                    .align(HAlign::Left, VAlign::Center)
+                    .ellipsis(),
             );
         }
         if app.agent_prompt_focused {
             let caret_x = txt_x
-                + factories
+                + ctx
+                    .factories
                     .measure_text(
                         &app.agent_prompt_input,
-                        FontKind::Ui,
-                        11.5,
-                        false,
-                        false,
                         txt_w,
-                        false,
+                        TextStyle::measure(FontKind::Ui, 11.5),
                     )
                     .0
                     .min(txt_w - 2.0);
-            surf.fill_rect(caret_x, bar_y + 7.0, 1.5, 14.0, COPILOT_BLUE);
+            ctx.surf
+                .fill_rect(caret_x, bar_y + 7.0, 1.5, 14.0, SIGNAL_AMBER);
         }
+        let send_rect = RectF::square(send_x, bar_y + 1.0, 26.0);
         draw_icon_button(
-            factories,
-            surf,
-            send_x,
-            bar_y + 1.0,
-            26.0,
-            "\u{E724}",
+            ctx.factories,
+            ctx.surf,
+            send_rect,
+            "lucide:send",
             11.5,
             if app.agent_prompt_input.trim().is_empty() {
                 TEXT_SECONDARY
             } else {
-                COPILOT_BLUE
+                SIGNAL_AMBER
             },
-            app.hover == HoverTarget::AgentPromptSend,
-            app.pressed == HoverTarget::AgentPromptSend,
+            (
+                app.hover == HoverTarget::AgentPromptSend,
+                app.pressed == HoverTarget::AgentPromptSend,
+            ),
         );
+        let new_rect = RectF::square(new_x, bar_y + 1.0, 26.0);
         draw_icon_button(
-            factories,
-            surf,
-            new_x,
-            bar_y + 1.0,
-            26.0,
-            "\u{E710}",
+            ctx.factories,
+            ctx.surf,
+            new_rect,
+            "lucide:plus",
             11.5,
             TEXT_SECONDARY,
-            app.hover == HoverTarget::AgentNewChat,
-            app.pressed == HoverTarget::AgentNewChat,
+            (
+                app.hover == HoverTarget::AgentNewChat,
+                app.pressed == HoverTarget::AgentNewChat,
+            ),
         );
         if panel_shown > 0.7 {
-            hits.push(
-                RectF {
-                    x: sx,
-                    y: bar_y,
-                    w: input_w,
-                    h: bar_h,
-                },
-                HoverTarget::AgentPromptInput,
-            );
-            hits.push(
-                RectF {
-                    x: send_x,
-                    y: bar_y + 1.0,
-                    w: 26.0,
-                    h: 26.0,
-                },
-                HoverTarget::AgentPromptSend,
-            );
-            hits.push(
-                RectF {
-                    x: new_x,
-                    y: bar_y + 1.0,
-                    w: 26.0,
-                    h: 26.0,
-                },
-                HoverTarget::AgentNewChat,
-            );
+            ctx.hits.push(bar_rect, HoverTarget::AgentPromptInput);
+            ctx.hits.push(send_rect, HoverTarget::AgentPromptSend);
+            ctx.hits.push(new_rect, HoverTarget::AgentNewChat);
         }
     }
-    surf.pop_layer();
+    ctx.surf.pop_layer();
 }

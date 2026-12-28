@@ -2,14 +2,18 @@ use std::fmt::Write as _;
 
 use mochi_winrt::strings::{fmt1, fmt2};
 
-use crate::d2d::{D2dFactories, D2dSurface, FontKind, HAlign, VAlign};
-use crate::features::widgets::place_picker::{PlacePickerTargets, draw_place_picker};
-use crate::render::{HitMap, RectF};
+use crate::d2d::{FontKind, HAlign, TextStyle, VAlign};
+use crate::features::widgets::place_picker::{
+    PlacePickerState, PlacePickerTargets, draw_place_picker,
+};
+use crate::render::{RectF, RenderCtx};
 use crate::state::{HoverTarget, NotchApp};
-use crate::theme::{Color, HOVER_FILL, TEXT_PRIMARY, TEXT_SECONDARY, WATER_BRUSH};
+use crate::theme::{
+    Color, HAIRLINE, SIGNAL_AMBER, SIGNAL_SOFT, SURFACE_HI, SURFACE_STEP, TEXT_HINT, TEXT_PRIMARY,
+    TEXT_SECONDARY,
+};
 
-pub(crate) use super::scene::draw_weather_sprite;
-use super::scene::{draw_weather_scene, weather_palette};
+use super::scene::draw_weather_scene;
 
 const WEATHER_PICKER_TARGETS: PlacePickerTargets = PlacePickerTargets {
     search_input: HoverTarget::WeatherSearchInput,
@@ -19,101 +23,35 @@ const WEATHER_PICKER_TARGETS: PlacePickerTargets = PlacePickerTargets {
     pick_place: HoverTarget::WeatherPickPlace,
 };
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "renders Atmospheric Horizon weather page"
-)]
-pub(crate) fn draw_weather_page(
-    app: &mut NotchApp,
-    factories: &D2dFactories,
-    surf: &mut D2dSurface,
-    hits: &mut HitMap,
-    px: f32,
-    py: f32,
-    pw: f32,
-    ph: f32,
-    interactive: bool,
-) {
-    let wx = px + 16.0;
-    let wy = py + 4.0;
-    let ww = pw - 32.0;
-    let wh = (ph - 12.0).max(110.0);
+pub(crate) fn draw_weather_page(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, rect: RectF) {
+    let wx = rect.x + 20.0;
+    let wy = rect.y + 4.0;
+    let ww = rect.w - 40.0;
+    let wh = (rect.h - 12.0).max(110.0);
     let s = app.lang.strings();
 
     if app.weather_report.is_none() || app.weather_picker_open {
         draw_place_picker(
             app,
-            factories,
-            surf,
-            hits,
-            wx,
-            wy,
-            ww,
-            wh,
-            app.accent,
-            &app.weather_search_input,
-            app.weather_search_focused,
-            &app.weather_places,
-            app.weather_report.is_some(),
-            &WEATHER_PICKER_TARGETS,
-            interactive,
+            ctx,
+            RectF::new(wx, wy, ww, wh),
+            PlacePickerState {
+                search_input: &app.weather_search_input,
+                search_focused: app.weather_search_focused,
+                places: &app.weather_places,
+                show_close: app.weather_report.is_some(),
+                targets: &WEATHER_PICKER_TARGETS,
+            },
         );
         return;
     }
 
-    let Some(rep) = app.weather_report.clone() else {
+    let Some(ref rep) = app.weather_report else {
         return;
     };
-    let (glow_a, glow_b) = weather_palette(&rep.icon, rep.is_day);
 
-    let hero_w = 296.0_f32;
-    surf.fill_rounded_rect_radial_glow(
-        wx,
-        wy,
-        hero_w,
-        wh,
-        16.0,
-        wx + hero_w * 0.78,
-        wy + wh * 0.28,
-        hero_w * 0.65,
-        wh * 0.95,
-        glow_a.with_alpha(0.24),
-        Color::argb(0, 0, 0, 0),
-    );
-    surf.fill_rounded_rect_radial_glow(
-        wx,
-        wy,
-        hero_w,
-        wh,
-        16.0,
-        wx + hero_w * 0.18,
-        wy + wh * 0.85,
-        hero_w * 0.55,
-        wh * 0.75,
-        glow_b.with_alpha(0.14),
-        Color::argb(0, 0, 0, 0),
-    );
-    surf.fill_rounded_rect(
-        wx,
-        wy,
-        hero_w,
-        wh,
-        16.0,
-        16.0,
-        Color::argb(0x10, 0xFF, 0xFF, 0xFF),
-    );
-    surf.draw_rounded_rect(
-        wx,
-        wy,
-        hero_w,
-        wh,
-        16.0,
-        16.0,
-        glow_a.lerp(TEXT_PRIMARY, 0.25).with_alpha(0.28),
-        1.0,
-        None,
-    );
-
+    // Left Column: City Pill + Hero Temp & Lucide Icon + Wind/Humidity Telemetry
+    let left_w = 204.0_f32;
     let city_name = app
         .store
         .data
@@ -122,256 +60,173 @@ pub(crate) fn draw_weather_page(
         .as_deref()
         .unwrap_or("Local");
     let city_w = (22.0
-        + factories
-            .measure_text(city_name, FontKind::Ui, 12.0, true, false, 170.0, false)
+        + ctx
+            .factories
+            .measure_text(
+                city_name,
+                140.0,
+                TextStyle::measure(FontKind::Ui, 11.5).semibold(),
+            )
             .0
         + 22.0)
-        .min(200.0);
+        .min(left_w);
     let city_hovered = app.hover == HoverTarget::WeatherCityBtn;
-    surf.fill_rounded_rect(
-        wx + 12.0,
-        wy + 10.0,
-        city_w,
-        22.0,
-        11.0,
+    let city_rect = RectF::new(wx, wy + 2.0, city_w, 22.0);
+    ctx.surf.fill_rounded_rect(
+        city_rect,
         11.0,
         if city_hovered {
-            HOVER_FILL
+            SURFACE_HI
         } else {
-            Color::argb(0x18, 0x00, 0x00, 0x00)
+            SURFACE_STEP
         },
     );
-    surf.draw_text(
-        factories,
-        "\u{E707}",
-        wx + 18.0,
-        wy + 10.0,
-        12.0,
-        22.0,
-        FontKind::Icon,
-        10.5,
-        false,
-        glow_a,
-        HAlign::Center,
-        VAlign::Center,
-        false,
-        false,
-        false,
-        false,
+    ctx.surf
+        .draw_rounded_rect(city_rect, 11.0, HAIRLINE, 1.0, None);
+    ctx.surf.draw_svg_icon(
+        ctx.factories,
+        "lucide:map-pin",
+        (wx + 7.0, wy + 7.5),
+        11.0,
+        SIGNAL_AMBER,
+        1.6,
     );
-    surf.draw_text(
-        factories,
+    ctx.surf.draw_text(
+        ctx.factories,
         city_name,
-        wx + 32.0,
-        wy + 10.0,
-        (city_w - 42.0).max(20.0),
-        22.0,
-        FontKind::Ui,
-        11.5,
-        true,
-        TEXT_PRIMARY,
-        HAlign::Left,
-        VAlign::Center,
-        false,
-        false,
-        true,
-        false,
+        RectF::new(wx + 21.0, wy + 2.0, (city_w - 40.0).max(20.0), 22.0),
+        TextStyle::new(FontKind::Ui, 11.5, TEXT_PRIMARY)
+            .semibold()
+            .align(HAlign::Left, VAlign::Center)
+            .ellipsis(),
     );
-    surf.draw_text(
-        factories,
-        "\u{E721}",
-        wx + 12.0 + city_w - 18.0,
-        wy + 10.0,
-        12.0,
-        22.0,
-        FontKind::Icon,
-        9.5,
-        false,
+    ctx.surf.draw_svg_icon(
+        ctx.factories,
+        "lucide:search",
+        (wx + city_w - 17.0, wy + 8.0),
+        10.0,
         if city_hovered {
             TEXT_PRIMARY
         } else {
-            TEXT_SECONDARY
+            TEXT_HINT
         },
-        HAlign::Center,
-        VAlign::Center,
-        false,
-        false,
-        false,
-        false,
+        1.6,
     );
-    if interactive {
-        hits.push(
-            RectF {
-                x: wx + 12.0,
-                y: wy + 10.0,
-                w: city_w,
-                h: 22.0,
-            },
-            HoverTarget::WeatherCityBtn,
-        );
+    if ctx.interactive {
+        ctx.hits.push(city_rect, HoverTarget::WeatherCityBtn);
     }
 
-    let hl = match (rep.high, rep.low) {
-        (Some(h), Some(l)) => format!(
-            "{} · H:{}° L:{}°",
-            rep.description,
-            h.round() as i64,
-            l.round() as i64
-        ),
-        _ => rep.description.clone(),
-    };
-    surf.draw_text(
-        factories,
-        &hl,
-        wx + 14.0,
-        wy + 36.0,
-        hero_w - 84.0,
-        18.0,
-        FontKind::Ui,
-        11.5,
-        false,
-        TEXT_PRIMARY.with_alpha(0.82),
-        HAlign::Left,
-        VAlign::Center,
-        false,
-        false,
-        true,
-        false,
+    let temp_y = wy + 34.0;
+    let temp_w = ctx
+        .factories
+        .measure_text(
+            &rep.temperature_text,
+            120.0,
+            TextStyle::measure(FontKind::Num, 44.0).semibold().tabular(),
+        )
+        .0;
+    ctx.surf.draw_text(
+        ctx.factories,
+        &rep.temperature_text,
+        RectF::new(wx, temp_y, temp_w + 6.0, 48.0),
+        TextStyle::new(FontKind::Num, 44.0, TEXT_PRIMARY)
+            .semibold()
+            .align(HAlign::Left, VAlign::Center)
+            .tabular(),
     );
-
     draw_weather_scene(
-        factories,
-        surf,
+        ctx.factories,
+        ctx.surf,
         &rep.icon,
         rep.is_day,
-        app.weather_anim_phase as f32,
-        wx + hero_w - 68.0,
-        wy + 10.0,
-        56.0,
+        (wx + temp_w + 14.0, temp_y + 8.0),
+        32.0,
     );
 
-    surf.draw_text(
-        factories,
-        &rep.temperature_text,
-        wx + 14.0,
-        wy + wh - 52.0,
-        104.0,
-        44.0,
-        FontKind::Display,
-        36.0,
-        true,
-        TEXT_PRIMARY,
-        HAlign::Left,
-        VAlign::Center,
-        true,
-        false,
-        false,
-        false,
+    let desc_line = if let Some(fl) = rep.feels_like {
+        format!(
+            "{}, {}",
+            rep.description,
+            fmt1(s.weather_feels, &(fl.round() as i64).to_string())
+        )
+    } else {
+        rep.description.clone()
+    };
+    ctx.surf.draw_text(
+        ctx.factories,
+        &desc_line,
+        RectF::new(wx, wy + 92.0, left_w, 18.0),
+        TextStyle::new(FontKind::Ui, 12.0, TEXT_SECONDARY)
+            .align(HAlign::Left, VAlign::Center)
+            .ellipsis(),
     );
 
-    let mut chips: Vec<String> = Vec::new();
-    if let Some(fl) = rep.feels_like {
-        chips.push(fmt1(s.weather_feels, &(fl.round() as i64).to_string()));
-    }
+    let mut meta_x = wx;
+    let meta_y = wy + 118.0;
     if let Some(w) = rep.wind_kmh {
-        chips.push(fmt1(s.weather_wind, &(w.round() as i64).to_string()));
+        let w_str = fmt1(s.weather_wind, &(w.round() as i64).to_string());
+        ctx.surf.draw_svg_icon(
+            ctx.factories,
+            "lucide:wind",
+            (meta_x, meta_y + 3.0),
+            12.0,
+            TEXT_HINT,
+            1.6,
+        );
+        let ww_txt = ctx
+            .factories
+            .measure_text(
+                &w_str,
+                90.0,
+                TextStyle::measure(FontKind::Num, 11.5).tabular(),
+            )
+            .0;
+        ctx.surf.draw_text(
+            ctx.factories,
+            &w_str,
+            RectF::new(meta_x + 16.0, meta_y, ww_txt + 4.0, 18.0),
+            TextStyle::new(FontKind::Num, 11.5, TEXT_HINT)
+                .align(HAlign::Left, VAlign::Center)
+                .tabular(),
+        );
+        meta_x += 16.0 + ww_txt + 14.0;
     }
     if let Some(hum) = rep.humidity {
-        chips.push(format!("{hum}%"));
-    }
-    let mut chip_x = wx + hero_w - 12.0;
-    let chip_y = wy + wh - 32.0;
-    for chip in chips.iter().rev().take(3) {
-        let cw = (factories
-            .measure_text(chip, FontKind::Ui, 10.5, false, true, 100.0, false)
-            .0
-            + 14.0)
-            .max(36.0);
-        chip_x -= cw;
-        if chip_x < wx + 108.0 {
-            break;
-        }
-        surf.fill_rounded_rect(
-            chip_x,
-            chip_y,
-            cw,
-            20.0,
-            10.0,
-            10.0,
-            Color::argb(0x38, 0x00, 0x00, 0x00),
+        let h_str = format!("{hum}%");
+        ctx.surf.draw_svg_icon(
+            ctx.factories,
+            "lucide:droplets",
+            (meta_x, meta_y + 3.0),
+            12.0,
+            TEXT_HINT,
+            1.6,
         );
-        surf.draw_rounded_rect(
-            chip_x,
-            chip_y,
-            cw,
-            20.0,
-            10.0,
-            10.0,
-            Color::argb(0x1A, 0xFF, 0xFF, 0xFF),
-            1.0,
-            None,
+        ctx.surf.draw_text(
+            ctx.factories,
+            &h_str,
+            RectF::new(meta_x + 16.0, meta_y, 48.0, 18.0),
+            TextStyle::new(FontKind::Num, 11.5, TEXT_HINT)
+                .align(HAlign::Left, VAlign::Center)
+                .tabular(),
         );
-        surf.draw_text(
-            factories,
-            chip,
-            chip_x,
-            chip_y,
-            cw,
-            20.0,
-            FontKind::Ui,
-            10.5,
-            false,
-            TEXT_PRIMARY.with_alpha(0.88),
-            HAlign::Center,
-            VAlign::Center,
-            true,
-            false,
-            false,
-            false,
-        );
-        chip_x -= 5.0;
     }
 
-    let cx = wx + hero_w + 12.0;
-    let cw = (ww - hero_w - 12.0).max(240.0);
-    surf.fill_rounded_rect(
-        cx,
-        wy,
-        cw,
-        wh,
-        16.0,
-        16.0,
-        Color::argb(0x0E, 0xFF, 0xFF, 0xFF),
-    );
-    surf.draw_rounded_rect(
-        cx,
-        wy,
-        cw,
-        wh,
-        16.0,
-        16.0,
-        Color::argb(0x1A, 0xFF, 0xFF, 0xFF),
-        1.0,
-        None,
-    );
+    // Vertical Hairline Divider
+    let div_x = wx + left_w + 12.0;
+    ctx.surf
+        .fill_rect(div_x, wy + 6.0, 1.0, (wh - 12.0).max(20.0), HAIRLINE);
 
-    surf.draw_text(
-        factories,
+    // Right Column: Atmospheric Spline + Rain Pill Bars
+    let cx = div_x + 18.0;
+    let cw = (wx + ww - cx).max(240.0);
+
+    ctx.surf.draw_text(
+        ctx.factories,
         s.weather_hourly,
-        cx + 14.0,
-        wy + 8.0,
-        160.0,
-        18.0,
-        FontKind::Ui,
-        11.0,
-        true,
-        TEXT_SECONDARY,
-        HAlign::Left,
-        VAlign::Center,
-        false,
-        false,
-        true,
-        false,
+        RectF::new(cx, wy + 2.0, 200.0, 18.0),
+        TextStyle::new(FontKind::Ui, 11.5, TEXT_SECONDARY)
+            .align(HAlign::Left, VAlign::Center)
+            .ellipsis(),
     );
 
     let peak_rain = rep
@@ -382,28 +237,20 @@ pub(crate) fn draw_weather_page(
     let (rain_lbl, rain_col) = if let Some(pk) = peak_rain {
         (
             fmt2(s.weather_rain_peak, &pk.rain_chance.to_string(), &pk.label),
-            WATER_BRUSH,
+            SIGNAL_AMBER,
         )
     } else {
-        (s.weather_dry.to_string(), TEXT_SECONDARY)
+        (s.weather_dry.to_string(), TEXT_HINT)
     };
-    surf.draw_text(
-        factories,
+    ctx.surf.draw_text(
+        ctx.factories,
         &rain_lbl,
-        cx + cw - 190.0,
-        wy + 8.0,
-        176.0,
-        18.0,
-        FontKind::Ui,
-        11.0,
-        peak_rain.is_some(),
-        rain_col,
-        HAlign::Right,
-        VAlign::Center,
-        true,
-        false,
-        true,
-        false,
+        RectF::new(cx + cw - 190.0, wy + 2.0, 190.0, 18.0),
+        TextStyle::new(FontKind::Ui, 11.5, rain_col)
+            .with_semibold(peak_rain.is_some())
+            .align(HAlign::Right, VAlign::Center)
+            .tabular()
+            .ellipsis(),
     );
 
     let mut pts_data: [(&str, f64, i64); 6] = [("", 0.0, 0); 6];
@@ -434,11 +281,11 @@ pub(crate) fn draw_weather_page(
         .fold(f64::NEG_INFINITY, f64::max);
     let span = (max_t - min_t).max(3.0);
 
-    let plot_x = cx + 28.0;
-    let plot_w = (cw - 56.0).max(120.0);
-    let plot_top = wy + 42.0;
+    let plot_x = cx + 24.0;
+    let plot_w = (cw - 48.0).max(120.0);
+    let plot_top = wy + 40.0;
     let plot_bot = wy + 82.0;
-    let baseline_y = wy + 90.0;
+    let baseline_y = wy + 92.0;
 
     let mut curve_pts = [(0.0_f32, 0.0_f32); 6];
     for (i, (_, temp, _)) in pts_slice.iter().enumerate() {
@@ -453,94 +300,67 @@ pub(crate) fn draw_weather_page(
         curve_pts[i] = (px_i, py_i);
     }
 
-    surf.draw_smooth_curve_with_fill(
-        factories,
+    ctx.surf.draw_smooth_curve_with_fill(
+        ctx.factories,
         &curve_pts[..n],
         baseline_y,
-        glow_a,
-        2.2,
-        glow_a.with_alpha(0.30),
-        glow_b.with_alpha(0.0),
+        (SIGNAL_AMBER, 2.2),
+        (SIGNAL_SOFT, Color::argb(0, 0, 0, 0)),
     );
 
+    let col_w = (cw / (n as f32)).max(40.0);
     let mut lbl_buf = String::with_capacity(16);
     for (i, (&(px_i, py_i), &(lbl, temp, rain))) in
         curve_pts[..n].iter().zip(pts_slice.iter()).enumerate()
     {
         if i == 0 {
-            surf.fill_ellipse(px_i, py_i, 5.5, 5.5, glow_a.with_alpha(0.35));
-            surf.fill_ellipse(px_i, py_i, 3.5, 3.5, TEXT_PRIMARY);
+            ctx.surf.fill_ellipse(px_i, py_i, 3.5, 3.5, TEXT_PRIMARY);
         } else {
-            surf.fill_ellipse(px_i, py_i, 3.0, 3.0, glow_a.lerp(glow_b, (i as f32) / 5.0));
+            ctx.surf.fill_ellipse(px_i, py_i, 2.5, 2.5, SIGNAL_AMBER);
         }
         lbl_buf.clear();
         let _ = write!(lbl_buf, "{}°", temp.round() as i64);
-        surf.draw_text(
-            factories,
+        ctx.surf.draw_text(
+            ctx.factories,
             &lbl_buf,
-            px_i - 20.0,
-            py_i - 18.0,
-            40.0,
-            14.0,
-            FontKind::Ui,
-            11.0,
-            i == 0,
-            if i == 0 {
-                TEXT_PRIMARY
-            } else {
-                TEXT_PRIMARY.with_alpha(0.85)
-            },
-            HAlign::Center,
-            VAlign::Center,
-            true,
-            false,
-            false,
-            false,
+            RectF::new(px_i - 20.0, py_i - 18.0, 40.0, 14.0),
+            TextStyle::new(
+                FontKind::Num,
+                11.0,
+                if i == 0 { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            )
+            .with_semibold(i == 0)
+            .align(HAlign::Center, VAlign::Center)
+            .tabular(),
         );
 
-        surf.draw_text(
-            factories,
-            lbl,
-            px_i - 24.0,
-            wy + 93.0,
-            48.0,
-            14.0,
-            FontKind::Ui,
-            10.0,
-            i == 0,
-            if i == 0 { TEXT_PRIMARY } else { TEXT_SECONDARY },
-            HAlign::Center,
-            VAlign::Center,
-            true,
-            false,
-            false,
-            false,
+        // Rain Pill Bar + Time/Rain Label
+        let cell_x = cx + (i as f32) * col_w + 4.0;
+        let cell_w = (col_w - 8.0).max(24.0);
+        let bar_h = (4.0 + (rain.clamp(0, 100) as f32 / 100.0) * 10.0).clamp(4.0, 14.0);
+        let bar_y = wy + 114.0 - bar_h;
+        let bar_col = if rain >= 25 { SIGNAL_AMBER } else { SURFACE_HI };
+        ctx.surf.fill_rounded_rect(
+            RectF::new(cell_x, bar_y, cell_w, bar_h),
+            bar_h * 0.5,
+            bar_col,
         );
 
-        let r_col = if rain >= 25 {
-            WATER_BRUSH
-        } else {
-            TEXT_SECONDARY.with_alpha(0.65)
-        };
         lbl_buf.clear();
-        let _ = write!(lbl_buf, "{rain}%");
-        surf.draw_text(
-            factories,
+        let _ = write!(lbl_buf, "{lbl} {rain}%");
+        ctx.surf.draw_text(
+            ctx.factories,
             &lbl_buf,
-            px_i - 20.0,
-            wy + 108.0,
-            40.0,
-            13.0,
-            FontKind::Ui,
-            9.5,
-            rain >= 25,
-            r_col,
-            HAlign::Center,
-            VAlign::Center,
-            true,
-            false,
-            false,
-            false,
+            RectF::new(cell_x - 4.0, wy + 118.0, cell_w + 8.0, 14.0),
+            TextStyle::new(
+                FontKind::Ui,
+                10.0,
+                if rain >= 25 { SIGNAL_AMBER } else { TEXT_HINT },
+            )
+            .with_semibold(rain >= 25)
+            .align(HAlign::Center, VAlign::Center)
+            .tabular()
+            .ellipsis(),
         );
     }
 }

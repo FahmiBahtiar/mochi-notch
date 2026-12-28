@@ -1,10 +1,11 @@
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, GetDIBits, GetObjectW,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, GetDIBits,
+    GetObjectW,
 };
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
@@ -28,8 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, EnumWindows, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetIconInfo,
     GetWindow, GetWindowLongW, GetWindowThreadProcessId, HWND_TOPMOST, ICONINFO, IsIconic,
     IsWindow, IsWindowVisible, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos,
-    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows_core::{BOOL, PCWSTR};
 
@@ -62,15 +63,48 @@ pub fn get_idle_ms() -> u64 {
     }
 }
 
+fn first_visible_topmost_above(hwnd: HWND) -> Option<isize> {
+    let mut cur = hwnd;
+    for _ in 0..32 {
+        // SAFETY: `cur` is a valid HWND returned by `GetWindow`.
+        let Ok(prev) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else {
+            break;
+        };
+        if prev.is_invalid() {
+            break;
+        }
+        // SAFETY: Win32 window queries accept any HWND safely.
+        let (visible, topmost) = unsafe {
+            (
+                IsWindowVisible(prev).as_bool(),
+                (GetWindowLongW(prev, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0,
+            )
+        };
+        if visible && topmost {
+            return Some(prev.0 as isize);
+        }
+        cur = prev;
+    }
+    None
+}
+
 pub fn keep_topmost(hwnd: HWND) {
+    static UNOVERTAKABLE_PREV: AtomicIsize = AtomicIsize::new(0);
     // SAFETY: `hwnd` is a valid window handle owned by this process.
     unsafe {
         let is_topmost = (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0;
-        let has_topmost_above = GetWindow(hwnd, GW_HWNDPREV).is_ok_and(|prev| {
-            !prev.is_invalid() && (GetWindowLongW(prev, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0
-        });
-        if is_topmost && !has_topmost_above {
-            return;
+        let above = first_visible_topmost_above(hwnd);
+        if is_topmost {
+            match above {
+                None => {
+                    UNOVERTAKABLE_PREV.store(0, Ordering::Relaxed);
+                    return;
+                }
+                Some(prev_raw) if prev_raw == UNOVERTAKABLE_PREV.load(Ordering::Relaxed) => {
+                    return;
+                }
+                Some(_) => {}
+            }
         }
         let _ = SetWindowPos(
             hwnd,
@@ -79,8 +113,15 @@ pub fn keep_topmost(hwnd: HWND) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW,
         );
+        if let Some(after) = first_visible_topmost_above(hwnd)
+            && Some(after) == above
+        {
+            UNOVERTAKABLE_PREV.store(after, Ordering::Relaxed);
+        } else {
+            UNOVERTAKABLE_PREV.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -244,68 +285,72 @@ fn is_foreground_hwnd(handle: i64) -> bool {
 }
 
 pub fn trigger_vscode_chat_action(window: Option<(i64, i32)>, action: VsCodeChatAction) {
-    std::thread::spawn(move || {
-        let target = window
-            .filter(|&(_, pid)| pid > 0 && process_is_vscode(pid as u32))
-            .or_else(find_vscode_window);
-        let Some((handle, pid)) = target else {
-            return;
-        };
-        if !focus_host_window(handle, pid) {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(70));
-        if !is_foreground_hwnd(handle) {
-            return;
-        }
-        match action {
-            VsCodeChatAction::OpenChat => {
-                send_key_chord(&[VK_CONTROL, VK_MENU], VK_I);
+    let _ = std::thread::Builder::new()
+        .name("mochi-vscode-action".to_string())
+        .spawn(move || {
+            let target = window
+                .filter(|&(_, pid)| pid > 0 && process_is_vscode(pid as u32))
+                .or_else(find_vscode_window);
+            let Some((handle, pid)) = target else {
+                return;
+            };
+            if !focus_host_window(handle, pid) {
+                return;
             }
-            VsCodeChatAction::NewChat => {
-                send_key_chord(&[VK_CONTROL, VK_MENU], VK_I);
-                std::thread::sleep(std::time::Duration::from_millis(90));
-                if is_foreground_hwnd(handle) {
-                    send_key_chord(&[VK_CONTROL], VK_L);
+            std::thread::sleep(std::time::Duration::from_millis(70));
+            if !is_foreground_hwnd(handle) {
+                return;
+            }
+            match action {
+                VsCodeChatAction::OpenChat => {
+                    send_key_chord(&[VK_CONTROL, VK_MENU], VK_I);
                 }
-            }
-            VsCodeChatAction::StopAgent => {
-                send_key_chord(&[VK_MENU], VK_BACK);
-            }
-            VsCodeChatAction::SendPrompt(prompt) => {
-                let trimmed = prompt.trim();
-                if trimmed.is_empty() {
-                    return;
-                }
-                let prev_clip = crate::clipboard::read_clipboard_payload();
-                crate::clipboard::write_transient_clipboard_text(trimmed);
-                send_key_chord(&[VK_CONTROL, VK_MENU], VK_I);
-                std::thread::sleep(std::time::Duration::from_millis(130));
-                if is_foreground_hwnd(handle) {
-                    send_key_chord(&[VK_CONTROL], VK_V);
-                    std::thread::sleep(std::time::Duration::from_millis(60));
+                VsCodeChatAction::NewChat => {
+                    send_key_chord(&[VK_CONTROL, VK_MENU], VK_I);
+                    std::thread::sleep(std::time::Duration::from_millis(90));
                     if is_foreground_hwnd(handle) {
-                        send_key_chord(&[], VK_RETURN);
+                        send_key_chord(&[VK_CONTROL], VK_L);
                     }
                 }
-                if let Some((_, prev)) = prev_clip {
-                    std::thread::sleep(std::time::Duration::from_millis(80));
-                    let _ = crate::clipboard::write_clipboard_payload(&prev);
+                VsCodeChatAction::StopAgent => {
+                    send_key_chord(&[VK_MENU], VK_BACK);
+                }
+                VsCodeChatAction::SendPrompt(prompt) => {
+                    let trimmed = prompt.trim();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    let prev_clip = crate::clipboard::read_clipboard_payload();
+                    crate::clipboard::write_transient_clipboard_text(trimmed);
+                    send_key_chord(&[VK_CONTROL, VK_MENU], VK_I);
+                    std::thread::sleep(std::time::Duration::from_millis(130));
+                    if is_foreground_hwnd(handle) {
+                        send_key_chord(&[VK_CONTROL], VK_V);
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        if is_foreground_hwnd(handle) {
+                            send_key_chord(&[], VK_RETURN);
+                        }
+                    }
+                    if let Some((_, prev)) = prev_clip {
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        let _ = crate::clipboard::write_clipboard_payload(&prev);
+                    }
                 }
             }
-        }
-    });
+        });
 }
 
 pub fn send_terminal_interrupt(handle: i64, pid: i32) {
-    std::thread::spawn(move || {
-        if focus_host_window(handle, pid) {
-            std::thread::sleep(std::time::Duration::from_millis(70));
-            if is_foreground_hwnd(handle) {
-                send_key_chord(&[VK_CONTROL], VK_C);
+    let _ = std::thread::Builder::new()
+        .name("mochi-terminal-int".to_string())
+        .spawn(move || {
+            if focus_host_window(handle, pid) {
+                std::thread::sleep(std::time::Duration::from_millis(70));
+                if is_foreground_hwnd(handle) {
+                    send_key_chord(&[VK_CONTROL], VK_C);
+                }
             }
-        }
-    });
+        });
 }
 
 pub struct Autostart;
@@ -569,6 +614,8 @@ fn hicon_to_bgra(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Optio
     }
     let color_bmp = icon_info.hbmColor;
     let mask_bmp = icon_info.hbmMask;
+    let _color_guard = crate::raii::GdiObjGuard(color_bmp.into());
+    let _mask_guard = crate::raii::GdiObjGuard(mask_bmp.into());
     let mut bm = BITMAP::default();
     let target_bmp = if !color_bmp.is_invalid() {
         color_bmp
@@ -584,15 +631,6 @@ fn hicon_to_bgra(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Optio
         )
     };
     if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 || bm.bmWidth > 1024 || bm.bmHeight > 1024 {
-        // SAFETY: Bitmaps from `GetIconInfo` must be deleted.
-        unsafe {
-            if !color_bmp.is_invalid() {
-                let _ = DeleteObject(color_bmp.into());
-            }
-            if !mask_bmp.is_invalid() {
-                let _ = DeleteObject(mask_bmp.into());
-            }
-        }
         return None;
     }
     let w = bm.bmWidth as u32;
@@ -615,11 +653,14 @@ fn hicon_to_bgra(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Optio
     };
     let mut pixels = vec![0u8; buf_len];
     // SAFETY: `CreateCompatibleDC(None)` creates a screen-compatible memory DC.
-    let hdc = unsafe { CreateCompatibleDC(None) };
+    let hdc = crate::raii::DcGuard(unsafe { CreateCompatibleDC(None) });
+    if hdc.raw().is_invalid() {
+        return None;
+    }
     // SAFETY: `hdc`, `target_bmp`, `pixels`, and `bmi` are valid.
     let lines = unsafe {
         GetDIBits(
-            hdc,
+            hdc.raw(),
             target_bmp,
             0,
             h,
@@ -628,16 +669,9 @@ fn hicon_to_bgra(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Optio
             DIB_RGB_COLORS,
         )
     };
-    // SAFETY: Clean up GDI handles.
-    unsafe {
-        let _ = DeleteDC(hdc);
-        if !color_bmp.is_invalid() {
-            let _ = DeleteObject(color_bmp.into());
-        }
-        if !mask_bmp.is_invalid() {
-            let _ = DeleteObject(mask_bmp.into());
-        }
-    }
+    drop(hdc);
+    drop(_color_guard);
+    drop(_mask_guard);
     if lines == 0 {
         return None;
     }

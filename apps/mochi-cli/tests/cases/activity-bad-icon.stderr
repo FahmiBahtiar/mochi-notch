@@ -1,4 +1,4 @@
-unknown icon "skull"; use one of: activity, code, build, download, upload, sync, agent, bell, timer, claude, cursor, codex, copilot
+unknown icon "skull"; use one of: activity, code, build, download, upload, sync, agent, bell, timer, claude, cursor, codex, copilot, antigravity
 
 Usage:
   mochi-cli activity set <id> --title <text> [--text <text>] [--progress <0-1 or N%>] [--icon <name>] [--ttl <seconds>]
@@ -8,5 +8,5 @@ Usage:
   mochi-cli activity end <id>                        remove it now (an id already gone is fine)
 Send --title every time: a running activity nobody updates expires (10 min, or --ttl), and
 an id that is gone needs a title to come back.
-Icons: activity, code, build, download, upload, sync, agent, bell, timer, claude, cursor, codex, copilot
+Icons: activity, code, build, download, upload, sync, agent, bell, timer, claude, cursor, codex, copilot, antigravity
 Exit codes: 0 shown, 1 bad arguments, 2 Mochi isn't running, 3 refused (the reason is printed).

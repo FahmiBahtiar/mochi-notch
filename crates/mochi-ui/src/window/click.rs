@@ -13,6 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use mochi_winrt::google::GoogleAuth;
+use mochi_winrt::mochi_system::actions::PowerConfirmAction;
+use mochi_winrt::mochi_system::telemetry::SystemSubTab;
 use mochi_winrt::native::{
     VsCodeChatAction, focus_host_window, send_terminal_interrupt, trigger_vscode_chat_action,
 };
@@ -120,19 +122,7 @@ pub(super) fn handle_click(
                 }
             }
             HoverTarget::Tab(i) => {
-                let page = match i {
-                    1 => NotchPage::Agenda,
-                    2 => NotchPage::Focus,
-                    3 => NotchPage::Water,
-                    4 => NotchPage::Pray,
-                    5 => NotchPage::Tasks,
-                    6 => NotchPage::Shelf,
-                    7 => NotchPage::Notifications,
-                    8 => NotchPage::Clipboard,
-                    9 => NotchPage::Weather,
-                    _ => NotchPage::Media,
-                };
-                app.select_page(page, Some(&host.factories));
+                app.select_page(NotchPage::from_index(i), Some(&host.factories));
             }
             HoverTarget::SettingsBtn => open_settings = true,
             HoverTarget::RefreshBtn => {
@@ -196,7 +186,7 @@ pub(super) fn handle_click(
                             let session_res = app
                                 .google_auth
                                 .lock()
-                                .map_err(|_| "lock".to_string())
+                                .map_err(|_| mochi_winrt::error::GoogleError::LockPoisoned)
                                 .and_then(|mut g| {
                                     g.begin_oauth(
                                         &[
@@ -214,13 +204,15 @@ pub(super) fn handle_click(
                                     app.calendar_error = None;
                                     let tx = host.bg_tx.clone();
                                     let hwnd_raw = host.hwnd.0 as usize;
-                                    std::thread::spawn(move || {
-                                        let res = session.wait_and_exchange(cancel, lang);
-                                        let _ = tx.send(BgEvent::GoogleAuthDone(res));
-                                        post_wake(hwnd_raw);
-                                    });
+                                    let _ = std::thread::Builder::new()
+                                        .name("mochi-oauth-wait".to_string())
+                                        .spawn(move || {
+                                            let res = session.wait_and_exchange(cancel, lang);
+                                            let _ = tx.send(BgEvent::GoogleAuthDone(res));
+                                            post_wake(hwnd_raw);
+                                        });
                                 }
-                                Err(e) => app.calendar_error = Some(e),
+                                Err(e) => app.calendar_error = Some(e.to_string()),
                             }
                         }
                     }
@@ -496,6 +488,74 @@ pub(super) fn handle_click(
             HoverTarget::PrayClosePicker => {
                 app.pray_picker_open = false;
                 app.pray_places.clear();
+            }
+            HoverTarget::ActionVolumeMute => {
+                if let Some(ref svc) = app.audio_service {
+                    svc.toggle_master_mute();
+                }
+            }
+            HoverTarget::ActionOutputCycle => {
+                if let Some(ref svc) = app.audio_service {
+                    svc.cycle_render_device();
+                }
+            }
+            HoverTarget::ActionWifi => {
+                if let Some(ref svc) = app.action_service {
+                    svc.toggle_wifi();
+                }
+            }
+            HoverTarget::ActionBluetooth => {
+                if let Some(ref svc) = app.action_service {
+                    svc.toggle_bluetooth();
+                }
+            }
+            HoverTarget::ActionMic => {
+                if let Some(ref svc) = app.audio_service {
+                    svc.toggle_mic_mute();
+                }
+            }
+            HoverTarget::ActionKeepAwake => {
+                if let Some(ref svc) = app.action_service {
+                    svc.toggle_keep_awake();
+                }
+            }
+            HoverTarget::ActionDarkMode => {
+                if let Some(ref svc) = app.action_service {
+                    svc.toggle_dark_mode();
+                }
+            }
+            HoverTarget::ActionPowerPlan => {
+                if let Some(ref svc) = app.action_service {
+                    svc.cycle_power_plan();
+                }
+            }
+            HoverTarget::ActionLock => {
+                if let Some(ref svc) = app.action_service {
+                    svc.lock_screen();
+                }
+            }
+            HoverTarget::ActionDisplayOff => {
+                if app.trigger_power_confirm(PowerConfirmAction::DisplayOff)
+                    && let Some(ref svc) = app.action_service
+                {
+                    svc.display_off();
+                }
+            }
+            HoverTarget::ActionSleep => {
+                if app.trigger_power_confirm(PowerConfirmAction::Sleep)
+                    && let Some(ref svc) = app.action_service
+                {
+                    svc.sleep();
+                }
+            }
+            HoverTarget::ActionWinSettings => {
+                NotchApp::open_external_url("ms-settings:");
+            }
+            HoverTarget::SystemSubTab(idx) => {
+                app.system_subtab = SystemSubTab::from_index(idx);
+            }
+            HoverTarget::SystemOverviewCard(idx) => {
+                app.system_subtab = SystemSubTab::from_index(idx);
             }
             _ => {}
         }

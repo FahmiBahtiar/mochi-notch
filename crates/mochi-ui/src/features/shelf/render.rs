@@ -2,36 +2,25 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use mochi_winrt::strings::fmt1;
 
-use crate::d2d::{D2dFactories, D2dSurface, FontKind, HAlign, VAlign};
-use crate::features::companion::render::draw_companion_sprite;
-use crate::features::companion::state::CompanionAnimator;
+use crate::d2d::{FontKind, HAlign, TextStyle, VAlign};
 use crate::features::widgets::render::{
-    draw_circle_button, draw_pill_button, draw_undo_toast, rounded_rect_geom,
+    draw_icon_button, draw_pill_button, draw_undo_toast, rounded_rect_geom,
 };
-use crate::render::{HitMap, RectF};
+use crate::render::{RectF, RenderCtx};
 use crate::state::{HoverTarget, NotchApp};
 use crate::theme::{
-    Color, OUTLINE, OVERLAY_BUTTON_FILL, SUBTLE_FILL, TEXT_PRIMARY, TEXT_SECONDARY,
+    EDGE_STROKE, HAIRLINE, SIGNAL_AMBER, SURFACE_HI, SURFACE_STEP, TEXT_HINT, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 
 use super::drop_fx::{draw_shelf_drop_burst, draw_shelf_drop_overlay};
 
-#[expect(clippy::too_many_arguments, reason = "renders shelf page")]
-pub(crate) fn draw_shelf_page(
-    app: &mut NotchApp,
-    factories: &D2dFactories,
-    surf: &mut D2dSurface,
-    hits: &mut HitMap,
-    px: f32,
-    py: f32,
-    pw: f32,
-    ph: f32,
-    interactive: bool,
-) {
-    let sx = px + 16.0;
-    let sy = py + 8.0;
-    let sw = pw - 32.0;
-    let sh = ph - 24.0;
+pub(crate) fn draw_shelf_page(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, rect: RectF) {
+    let sx = rect.x + 20.0;
+    let sy = rect.y + 4.0;
+    let sw = rect.w - 40.0;
+    let sh = (rect.h - 12.0).max(100.0);
+    let shelf_rect = RectF::new(sx, sy, sw, sh);
     let s = app.lang.strings();
 
     let drop_active = app.drop_hinting || app.drag_anim > 0.01;
@@ -44,64 +33,37 @@ pub(crate) fn draw_shelf_page(
     };
 
     if drop_active && da > 0.96 {
-        draw_shelf_drop_overlay(app, factories, surf, sx, sy, sw, sh, da);
+        draw_shelf_drop_overlay(app, ctx.factories, ctx.surf, shelf_rect, da);
         return;
     }
 
     if app.shelf_items.is_empty() && !drop_active {
-        surf.draw_rounded_rect(
-            sx,
-            sy,
-            sw,
-            sh,
-            14.0,
-            14.0,
-            OUTLINE,
-            1.5,
-            Some(&factories.dashed_stroke),
-        );
-        let cy = sy + (sh - 74.0) / 2.0;
-        let mut perch = CompanionAnimator::default();
-        perch.perch();
-        let rx = sx + sw / 2.0 - 38.0;
-        draw_companion_sprite(factories, surf, &perch, rx, cy, 48.0);
-        surf.draw_text(
-            factories,
-            "\u{E7B8}",
-            rx + 56.0,
-            cy + 22.0,
-            26.0,
-            26.0,
-            FontKind::Icon,
-            22.0,
-            false,
-            TEXT_SECONDARY,
-            HAlign::Left,
-            VAlign::Center,
-            false,
-            false,
-            false,
-            false,
-        );
-        surf.draw_text(
-            factories,
-            s.shelf_drop_here,
-            sx,
-            cy + 54.0,
-            sw,
+        ctx.surf.fill_rounded_rect(shelf_rect, 20.0, SURFACE_STEP);
+        ctx.surf.draw_rounded_rect(
+            shelf_rect,
             20.0,
-            FontKind::Ui,
-            13.0,
-            false,
-            TEXT_SECONDARY,
-            HAlign::Center,
-            VAlign::Top,
-            false,
-            false,
-            true,
-            false,
+            EDGE_STROKE,
+            1.5,
+            Some(&ctx.factories.dashed_stroke),
         );
-        draw_shelf_drop_burst(app, factories, surf, sx, sy, sw, sh);
+        let cy = sy + (sh - 52.0) * 0.5;
+        ctx.surf.draw_svg_icon(
+            ctx.factories,
+            "lucide:upload",
+            (sx + (sw - 24.0) * 0.5, cy),
+            24.0,
+            SIGNAL_AMBER,
+            1.8,
+        );
+        ctx.surf.draw_text(
+            ctx.factories,
+            s.shelf_drop_here,
+            RectF::new(sx + 20.0, cy + 32.0, sw - 40.0, 20.0),
+            TextStyle::new(FontKind::Ui, 13.0, TEXT_SECONDARY)
+                .align(HAlign::Center, VAlign::Top)
+                .ellipsis(),
+        );
+        draw_shelf_drop_burst(app, ctx.factories, ctx.surf, shelf_rect);
         return;
     }
 
@@ -112,36 +74,92 @@ pub(crate) fn draw_shelf_page(
             1.0
         };
         if grid_op < 0.999 {
-            surf.push_layer(sx, sy, sw, sh, grid_op, None, None);
+            ctx.surf.push_layer(shelf_rect, grid_op, None, None);
         }
 
-        let footer_h = 32.0;
-        let grid_h = (sh - footer_h).max(40.0);
-        let cols = 8usize;
-        let col_w = sw / (cols as f32);
-        let rows = app.shelf_items.len().div_ceil(cols);
-        let total_h = (rows as f32) * 84.0;
-        let max_scroll = (total_h - grid_h).max(0.0) as f64;
+        // Left: Runway Drop Zone (190px wide)
+        let zone_w = 190.0_f32;
+        let zone_rect = RectF::new(sx, sy, zone_w, sh);
+        ctx.surf.fill_rounded_rect(zone_rect, 20.0, SURFACE_STEP);
+        ctx.surf.draw_rounded_rect(
+            zone_rect,
+            20.0,
+            EDGE_STROKE,
+            1.5,
+            Some(&ctx.factories.dashed_stroke),
+        );
+        let count = app.shelf_items.len();
+        let count_txt = if count == 1 {
+            s.shelf_count_one.to_string()
+        } else {
+            fmt1(s.shelf_count, &count.to_string())
+        };
+        let z_cy = sy + (sh - 86.0) * 0.5;
+        ctx.surf.draw_svg_icon(
+            ctx.factories,
+            "lucide:upload",
+            (sx + (zone_w - 20.0) * 0.5, z_cy),
+            20.0,
+            SIGNAL_AMBER,
+            1.8,
+        );
+        ctx.surf.draw_text(
+            ctx.factories,
+            s.shelf_drop_to_keep,
+            RectF::new(sx + 12.0, z_cy + 26.0, zone_w - 24.0, 18.0),
+            TextStyle::new(FontKind::Ui, 12.0, TEXT_PRIMARY)
+                .semibold()
+                .align(HAlign::Center, VAlign::Center)
+                .ellipsis(),
+        );
+        ctx.surf.draw_text(
+            ctx.factories,
+            &count_txt,
+            RectF::new(sx + 12.0, z_cy + 44.0, zone_w - 24.0, 16.0),
+            TextStyle::new(FontKind::Ui, 11.0, TEXT_HINT)
+                .align(HAlign::Center, VAlign::Center)
+                .ellipsis(),
+        );
+        let cw = (ctx
+            .factories
+            .measure_text(s.shelf_clear, 120.0, TextStyle::measure(FontKind::Ui, 11.5))
+            .0
+            + 24.0)
+            .clamp(64.0, zone_w - 32.0);
+        let clear_rect = RectF::new(sx + (zone_w - cw) * 0.5, sy + sh - 34.0, cw, 24.0);
+        draw_pill_button(
+            ctx.factories,
+            ctx.surf,
+            clear_rect,
+            None,
+            s.shelf_clear,
+            false,
+            (
+                app.hover == HoverTarget::ShelfClear,
+                app.pressed == HoverTarget::ShelfClear,
+            ),
+        );
+        if ctx.interactive && !app.drop_hinting {
+            ctx.hits.push(clear_rect, HoverTarget::ShelfClear);
+        }
+
+        // Right: Horizontal File Capsules
+        let rx = sx + zone_w + 14.0;
+        let rw = (sw - zone_w - 14.0).max(200.0);
+        let row_h = 44.0_f32;
+        let cap_h = 38.0_f32;
+        let total_h = (app.shelf_items.len() as f32) * row_h;
+        let max_scroll = (total_h - sh).max(0.0) as f64;
         app.shelf_scroll = app.shelf_scroll.clamp(0.0, max_scroll);
         let scroll = app.shelf_scroll as f32;
-        if interactive && !app.drop_hinting {
-            hits.scroll_rect = Some(RectF {
-                x: sx,
-                y: sy,
-                w: sw,
-                h: grid_h,
-            });
+        if ctx.interactive && !app.drop_hinting {
+            ctx.hits.scroll_rect = Some(RectF::new(rx, sy, rw, sh));
         }
 
-        surf.push_clip(sx, sy, sw, grid_h);
+        ctx.surf.push_clip(rx, sy, rw, sh);
         for i in 0..app.shelf_items.len() {
-            let col = i % cols;
-            let row = i / cols;
-            let tx = sx + (col as f32) * col_w + 1.0;
-            let base_ty = sy - scroll + (row as f32) * 84.0 + 1.0;
-            let tw = col_w - 2.0;
-            let th = 82.0;
-            if base_ty + th < sy || base_ty > sy + grid_h {
+            let base_ty = sy - scroll + (i as f32) * row_h;
+            if base_ty + cap_h < sy || base_ty > sy + sh {
                 continue;
             }
             let item = &app.shelf_items[i];
@@ -156,230 +174,112 @@ pub(crate) fn draw_shelf_page(
             let (ty, tile_scale) = if flash > 0.005 {
                 let p = (1.0 - flash).clamp(0.0, 1.0);
                 let ease_out = 1.0 - (1.0 - p).powi(3);
-                let elastic = if p < 0.45 {
-                    let u = p / 0.45;
-                    0.45 + 0.70 * (1.0 - (1.0 - u).powi(2))
-                } else {
-                    let u = (p - 0.45) / 0.55;
-                    1.15 - 0.15
-                        * (1.0
-                            - (1.0 - u).powi(2) * (1.0 - 0.35 * (u * std::f32::consts::PI).sin()))
-                };
-                (base_ty + 8.0 * (1.0 - ease_out), elastic)
+                (base_ty + 6.0 * (1.0 - ease_out), 1.0 + 0.03 * flash)
             } else {
                 (base_ty, 1.0)
             };
             if flash > 0.005 {
-                surf.set_transform(Matrix3x2::scale_around(
+                ctx.surf.set_transform(Matrix3x2::scale_around(
                     tile_scale,
                     tile_scale,
-                    Vector2::new(tx + tw * 0.5, ty + th * 0.5),
+                    Vector2::new(rx + rw * 0.5, ty + cap_h * 0.5),
                 ));
-                let glow = app.accent.lerp(TEXT_PRIMARY, 0.35);
-                surf.fill_rounded_rect(tx, ty, tw, th, 12.0, 12.0, glow.with_alpha(0.26 * flash));
-                surf.draw_rounded_rect(
-                    tx,
-                    ty,
-                    tw,
-                    th,
-                    12.0,
-                    12.0,
-                    glow.with_alpha(0.78 * flash),
-                    1.6,
-                    None,
-                );
-            } else if hovered {
-                surf.fill_rounded_rect(tx, ty, tw, th, 12.0, 12.0, SUBTLE_FILL);
             }
+            let bg = if hovered { SURFACE_HI } else { SURFACE_STEP };
+            let border = if flash > 0.005 {
+                SIGNAL_AMBER.with_alpha(0.85 * flash)
+            } else {
+                HAIRLINE
+            };
+            let cap_rect = RectF::new(rx, ty, rw, cap_h);
+            ctx.surf.fill_rounded_rect(cap_rect, 19.0, bg);
+            ctx.surf
+                .draw_rounded_rect(cap_rect, 19.0, border, 1.0, None);
+
             let op = if item.available { 1.0 } else { 0.45 };
-            let ix = tx + (tw - 44.0) / 2.0;
-            let iy = ty + 8.0;
+            let ix = rx + 10.0;
+            let iy = ty + (cap_h - 22.0) * 0.5;
             if let Some(ref dec) = item.decoded {
-                if let Some(bmp) = surf.get_or_upload_image(item.image_id, dec)
-                    && let Some(rgeom) = rounded_rect_geom(factories, ix, iy, 44.0, 40.0, 8.0)
+                if let Some(bmp) = ctx.surf.get_or_upload_image(item.image_id, dec)
+                    && let Some(rgeom) = rounded_rect_geom(ctx.factories, ix, iy, 22.0, 22.0, 6.0)
                 {
-                    surf.push_layer(ix, iy, 44.0, 40.0, op, Some(&rgeom), None);
-                    surf.draw_bitmap(&bmp, ix, iy, 44.0, 40.0, 1.0);
-                    surf.pop_layer();
+                    ctx.surf
+                        .push_layer(RectF::square(ix, iy, 22.0), op, Some(&rgeom), None);
+                    ctx.surf.draw_bitmap(&bmp, ix, iy, 22.0, 22.0, 1.0);
+                    ctx.surf.pop_layer();
                 }
             } else if let Some(ref icon) = item.icon
                 && let Some(bmp) =
-                    surf.get_or_upload_bgra(item.image_id, icon.width, icon.height, &icon.bgra)
+                    ctx.surf
+                        .get_or_upload_bgra(item.image_id, icon.width, icon.height, &icon.bgra)
             {
-                surf.draw_bitmap(&bmp, ix + 6.0, iy + 4.0, 32.0, 32.0, op);
+                ctx.surf.draw_bitmap(&bmp, ix, iy, 22.0, 22.0, op);
+            } else {
+                ctx.surf.draw_svg_icon(
+                    ctx.factories,
+                    "lucide:file-text",
+                    (ix + 3.0, iy + 3.0),
+                    16.0,
+                    SIGNAL_AMBER.with_alpha(op),
+                    1.6,
+                );
             }
-            surf.draw_text(
-                factories,
+
+            let rem_x = rx + rw - 30.0;
+            ctx.surf.draw_text(
+                ctx.factories,
                 &item.name,
-                tx + 4.0,
-                ty + 53.0,
-                tw - 8.0,
-                28.0,
-                FontKind::Ui,
-                11.0,
-                false,
-                TEXT_PRIMARY.with_alpha(op),
-                HAlign::Center,
-                VAlign::Top,
-                false,
-                true,
-                true,
-                false,
+                RectF::new(rx + 40.0, ty, (rem_x - (rx + 40.0) - 8.0).max(40.0), cap_h),
+                TextStyle::new(FontKind::Ui, 12.5, TEXT_PRIMARY.with_alpha(op))
+                    .align(HAlign::Left, VAlign::Center)
+                    .ellipsis(),
             );
-            if flash > 0.005 {
-                let p = (1.0 - flash).clamp(0.0, 1.0);
-                if (0.12..=0.82).contains(&p) {
-                    let sp = (p - 0.12) / 0.70;
-                    let sx_glow = tx + tw * (-0.2 + 1.4 * sp);
-                    surf.fill_rounded_rect_radial_glow(
-                        tx,
-                        ty,
-                        tw,
-                        th,
-                        12.0,
-                        sx_glow,
-                        ty + th * 0.45,
-                        26.0,
-                        44.0,
-                        TEXT_PRIMARY.with_alpha(0.32 * (1.0 - (sp * 2.0 - 1.0).abs())),
-                        Color::argb(0, 0, 0, 0),
-                    );
-                }
-                surf.set_transform(Matrix3x2::identity());
+            let rem_rect = RectF::square(rem_x, ty + (cap_h - 24.0) * 0.5, 24.0);
+            if hovered {
+                draw_icon_button(
+                    ctx.factories,
+                    ctx.surf,
+                    rem_rect,
+                    "lucide:x",
+                    9.5,
+                    TEXT_SECONDARY,
+                    (
+                        app.hover == HoverTarget::ShelfRemove(i),
+                        app.pressed == HoverTarget::ShelfRemove(i),
+                    ),
+                );
             }
-            if hovered && interactive {
-                let rx = tx + tw - 22.0;
-                let ry = ty + 2.0;
-                draw_circle_button(
-                    factories,
-                    surf,
-                    rx,
-                    ry,
-                    20.0,
-                    "\u{E711}",
-                    8.0,
-                    OVERLAY_BUTTON_FILL,
-                    TEXT_PRIMARY,
-                    app.hover == HoverTarget::ShelfRemove(i),
-                    app.pressed == HoverTarget::ShelfRemove(i),
-                );
-                hits.push(
-                    RectF {
-                        x: tx,
-                        y: ty,
-                        w: tw,
-                        h: th,
-                    },
-                    HoverTarget::ShelfTile(i),
-                );
-                hits.push(
-                    RectF {
-                        x: rx,
-                        y: ry,
-                        w: 20.0,
-                        h: 20.0,
-                    },
-                    HoverTarget::ShelfRemove(i),
-                );
-            } else if interactive && !app.drop_hinting {
-                hits.push(
-                    RectF {
-                        x: tx,
-                        y: ty,
-                        w: tw,
-                        h: th,
-                    },
-                    HoverTarget::ShelfTile(i),
-                );
+            if flash > 0.005 {
+                ctx.surf.set_transform(Matrix3x2::identity());
+            }
+            if ctx.interactive && !app.drop_hinting {
+                ctx.hits.push(cap_rect, HoverTarget::ShelfTile(i));
+                if hovered {
+                    ctx.hits.push(rem_rect, HoverTarget::ShelfRemove(i));
+                }
             }
         }
-        surf.pop_clip();
+        ctx.surf.pop_clip();
 
         if let Some(ref undo) = app.undo {
+            let prev_interactive = ctx.interactive;
+            ctx.interactive = prev_interactive && !app.drop_hinting;
             draw_undo_toast(
                 app,
-                factories,
-                surf,
-                hits,
-                sx,
-                sy + grid_h - 36.0,
-                sw,
+                ctx,
+                RectF::new(rx, sy + sh - 34.0, rw, 32.0),
                 &undo.message,
-                interactive && !app.drop_hinting,
             );
-        }
-
-        let fy = sy + grid_h + 4.0;
-        let count = app.shelf_items.len();
-        let count_txt = if count == 1 {
-            s.shelf_count_one.to_string()
-        } else {
-            fmt1(s.shelf_count, &count.to_string())
-        };
-        surf.draw_text(
-            factories,
-            &count_txt,
-            sx + 8.0,
-            fy,
-            sw - 100.0,
-            28.0,
-            FontKind::Ui,
-            11.0,
-            false,
-            TEXT_SECONDARY,
-            HAlign::Left,
-            VAlign::Center,
-            false,
-            false,
-            true,
-            false,
-        );
-        let cw = (factories
-            .measure_text(
-                s.shelf_clear,
-                FontKind::Ui,
-                12.0,
-                false,
-                false,
-                120.0,
-                false,
-            )
-            .0
-            + 24.0)
-            .max(64.0);
-        let cx = sx + sw - cw;
-        draw_pill_button(
-            factories,
-            surf,
-            cx,
-            fy,
-            cw,
-            28.0,
-            None,
-            s.shelf_clear,
-            false,
-            app.hover == HoverTarget::ShelfClear,
-            app.pressed == HoverTarget::ShelfClear,
-        );
-        if interactive && !app.drop_hinting {
-            hits.push(
-                RectF {
-                    x: cx,
-                    y: fy,
-                    w: cw,
-                    h: 28.0,
-                },
-                HoverTarget::ShelfClear,
-            );
+            ctx.interactive = prev_interactive;
         }
 
         if grid_op < 0.999 {
-            surf.pop_layer();
+            ctx.surf.pop_layer();
         }
     }
 
     if drop_active {
-        draw_shelf_drop_overlay(app, factories, surf, sx, sy, sw, sh, da);
+        draw_shelf_drop_overlay(app, ctx.factories, ctx.surf, shelf_rect, da);
     }
-    draw_shelf_drop_burst(app, factories, surf, sx, sy, sw, sh);
+    draw_shelf_drop_burst(app, ctx.factories, ctx.surf, shelf_rect);
 }

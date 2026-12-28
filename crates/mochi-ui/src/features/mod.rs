@@ -1,3 +1,4 @@
+pub mod action;
 pub mod activities;
 pub mod agenda;
 pub mod clipboard;
@@ -8,6 +9,7 @@ pub mod media;
 pub mod notifications;
 pub mod prayer;
 pub mod shelf;
+pub mod system;
 pub mod tasks;
 pub mod updates;
 pub mod water;

@@ -1,7 +1,10 @@
 use windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator};
 use windows_core::Interface;
 
+use crate::raii::ComGuard;
+
 pub fn locate_once() -> Option<(f64, f64)> {
+    let _com = ComGuard::mta();
     let status = Geolocator::RequestAccessAsync().ok()?.join().ok()?;
     if status != GeolocationAccessStatus::Allowed {
         return None;

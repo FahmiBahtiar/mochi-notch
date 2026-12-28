@@ -5,6 +5,7 @@ use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime};
 pub use mochi_calendar::port::CalendarEvent;
 use serde_json::Value;
 
+use crate::error::GoogleError;
 use crate::google::GoogleAuth;
 use crate::http::url_encode;
 
@@ -19,7 +20,7 @@ pub struct CalendarInfo {
 pub fn fetch_calendars_and_events(
     auth: &Mutex<GoogleAuth>,
     included_ids: Option<&[String]>,
-) -> Result<(Vec<CalendarInfo>, Vec<CalendarEvent>), String> {
+) -> Result<(Vec<CalendarInfo>, Vec<CalendarEvent>), GoogleError> {
     let resp = GoogleAuth::send_api_shared(
         auth,
         "GET",
@@ -27,9 +28,9 @@ pub fn fetch_calendars_and_events(
         None,
     )?;
     if !(200..300).contains(&resp.status) {
-        return Err(format!("HTTP {}", resp.status));
+        return Err(GoogleError::Message(format!("HTTP {}", resp.status)));
     }
-    let doc: Value = serde_json::from_str(&resp.body).map_err(|e| e.to_string())?;
+    let doc: Value = serde_json::from_str(&resp.body)?;
     let mut calendars = Vec::new();
     if let Some(items) = doc.get("items").and_then(Value::as_array) {
         for item in items {

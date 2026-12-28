@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use chrono::{Local, NaiveDateTime};
 pub use mochi_store::port::{
@@ -18,6 +19,7 @@ const SECRET_ENTROPY: &[u8] = b"Mochi.SecretFile.v1";
 const LEGACY_SECRET_ENTROPY: &[u8] = b"Yata.SecretFile.v1";
 
 static DATA_DIR_MIGRATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static DEFAULT_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 pub struct AppPaths;
 
@@ -29,29 +31,33 @@ impl AppPaths {
         {
             return PathBuf::from(overridden);
         }
-        let local = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let root = local.join("Mochi");
-        if !root.exists() {
-            let lock = DATA_DIR_MIGRATION_LOCK.get_or_init(|| Mutex::new(()));
-            let _guard = lock.lock().ok();
-            if !root.exists() {
-                for legacy_name in ["Yata", "Notch"] {
-                    let legacy = local.join(legacy_name);
-                    if legacy.exists() {
-                        if fs::rename(&legacy, &root).is_err() {
-                            if root.exists() {
-                                return root;
+        DEFAULT_DATA_DIR
+            .get_or_init(|| {
+                let local = std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir);
+                let root = local.join("Mochi");
+                if !root.exists() {
+                    let lock = DATA_DIR_MIGRATION_LOCK.get_or_init(|| Mutex::new(()));
+                    let _guard = lock.lock().ok();
+                    if !root.exists() {
+                        for legacy_name in ["Yata", "Notch"] {
+                            let legacy = local.join(legacy_name);
+                            if legacy.exists() {
+                                if fs::rename(&legacy, &root).is_err() {
+                                    if root.exists() {
+                                        return root;
+                                    }
+                                    return legacy;
+                                }
+                                break;
                             }
-                            return legacy;
                         }
-                        break;
                     }
                 }
-            }
-        }
-        root
+                root
+            })
+            .clone()
     }
 
     pub fn data_file() -> PathBuf {
@@ -104,18 +110,141 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+enum BgWriteOp {
+    Plain(Vec<u8>),
+    Secret(Vec<u8>),
+    Delete,
+}
+
+struct BgWriterState {
+    queue: VecDeque<(PathBuf, BgWriteOp)>,
+    in_flight: bool,
+}
+
+struct BgDiskWriter {
+    state: Arc<(Mutex<BgWriterState>, Condvar)>,
+}
+
+impl BgDiskWriter {
+    fn global() -> &'static Self {
+        static WRITER: OnceLock<BgDiskWriter> = OnceLock::new();
+        WRITER.get_or_init(|| {
+            let state = Arc::new((
+                Mutex::new(BgWriterState {
+                    queue: VecDeque::new(),
+                    in_flight: false,
+                }),
+                Condvar::new(),
+            ));
+            let bg = Arc::clone(&state);
+            let _ = std::thread::Builder::new()
+                .name("mochi-disk-writer".to_string())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let (lock, cvar) = &*bg;
+                    loop {
+                        let job = {
+                            let Ok(mut guard) = lock.lock() else {
+                                break;
+                            };
+                            while guard.queue.is_empty() {
+                                guard.in_flight = false;
+                                cvar.notify_all();
+                                let Ok(g) = cvar.wait(guard) else {
+                                    return;
+                                };
+                                guard = g;
+                            }
+                            guard.in_flight = true;
+                            guard.queue.pop_front()
+                        };
+                        if let Some((path, op)) = job {
+                            match op {
+                                BgWriteOp::Plain(bytes) => {
+                                    let _ = atomic_write(&path, &bytes);
+                                }
+                                BgWriteOp::Secret(mut plain) => {
+                                    if let Some(cipher) = dpapi_protect(&plain) {
+                                        let _ = atomic_write(&path, &cipher);
+                                    }
+                                    scrub_bytes(&mut plain);
+                                }
+                                BgWriteOp::Delete => {
+                                    let _ = fs::remove_file(&path);
+                                }
+                            }
+                        }
+                    }
+                });
+            Self { state }
+        })
+    }
+
+    fn enqueue(&self, path: PathBuf, op: BgWriteOp) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            if let Some(slot) = guard.queue.iter_mut().find(|(p, _)| *p == path) {
+                if let BgWriteOp::Secret(ref mut old) = slot.1 {
+                    scrub_bytes(old);
+                }
+                slot.1 = op;
+            } else {
+                guard.queue.push_back((path, op));
+            }
+            cvar.notify_all();
+        }
+    }
+
+    fn flush(&self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            while !guard.queue.is_empty() || guard.in_flight {
+                let Ok(g) = cvar.wait(guard) else {
+                    break;
+                };
+                guard = g;
+            }
+        }
+    }
+}
+
+/// Waits for any coalesced background disk writes (`data.json`, `clipboard.dat`) to complete.
+pub fn flush_background_writes() {
+    BgDiskWriter::global().flush();
+}
+
+pub(crate) fn scrub_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid mutable reference to an element of `bytes`.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn scrub_string(s: &mut String) {
+    // SAFETY: Writing `0u8` (ASCII NUL) preserves UTF-8 validity across all initialized bytes before `clear()`.
+    unsafe {
+        scrub_bytes(s.as_bytes_mut());
+    }
+    s.clear();
+}
+
+static LOG_LOCK: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
 pub struct Log;
 
 impl Log {
     fn write(level: &str, area: &str, message: &str) {
-        let lock = LOG_LOCK.get_or_init(|| Mutex::new(()));
-        let Ok(_guard) = lock.lock() else {
+        let lock = LOG_LOCK.get_or_init(|| Mutex::new(None));
+        let Ok(mut created_dir) = lock.lock() else {
             return;
         };
         let dir = AppPaths::logs_dir();
-        let _ = fs::create_dir_all(&dir);
+        if created_dir.as_ref() != Some(&dir) && fs::create_dir_all(&dir).is_ok() {
+            *created_dir = Some(dir.clone());
+        }
         let now = Local::now();
         let file = dir.join(format!("mochi-{}.log", now.format("%Y-%m-%d")));
         let line = format!(
@@ -148,22 +277,37 @@ pub struct SecretFile;
 impl SecretFile {
     pub fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
         let cipher = fs::read(path).ok()?;
-        let plain = dpapi_unprotect(&cipher)?;
-        serde_json::from_slice(&plain).ok()
+        let mut plain = dpapi_unprotect(&cipher)?;
+        let parsed = serde_json::from_slice(&plain).ok();
+        scrub_bytes(&mut plain);
+        parsed
     }
 
     pub fn write<T: Serialize>(path: &Path, value: &T) -> bool {
-        let Ok(plain) = serde_json::to_vec(value) else {
+        let Ok(mut plain) = serde_json::to_vec(value) else {
             return false;
         };
-        let Some(cipher) = dpapi_protect(&plain) else {
+        let cipher = dpapi_protect(&plain);
+        scrub_bytes(&mut plain);
+        let Some(cipher) = cipher else {
             return false;
         };
         atomic_write(path, &cipher).is_ok()
     }
 
+    /// Serializes `value` and offloads DPAPI encryption + atomic fsync to the background disk writer.
+    pub fn write_async<T: Serialize>(path: PathBuf, value: &T) {
+        if let Ok(plain) = serde_json::to_vec(value) {
+            BgDiskWriter::global().enqueue(path, BgWriteOp::Secret(plain));
+        }
+    }
+
     pub fn delete(path: &Path) {
         let _ = fs::remove_file(path);
+    }
+
+    pub fn delete_async(path: PathBuf) {
+        BgDiskWriter::global().enqueue(path, BgWriteOp::Delete);
     }
 }
 
@@ -234,13 +378,14 @@ fn dpapi_unprotect_with_entropy(cipher: &[u8], entropy: &[u8]) -> Option<Vec<u8>
     if ok.is_err() || out_blob.pbData.is_null() {
         return None;
     }
-    // SAFETY: `out_blob.pbData` is valid for `out_blob.cbData` bytes.
-    let bytes =
-        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }.to_vec();
-    // SAFETY: `out_blob.pbData` was allocated by `CryptUnprotectData`.
-    unsafe {
+    // SAFETY: `out_blob.pbData` is valid for `out_blob.cbData` bytes; scrub plaintext before freeing.
+    let bytes = unsafe {
+        let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
+        let copy = slice.to_vec();
+        scrub_bytes(slice);
         let _ = LocalFree(Some(HLOCAL(out_blob.pbData.cast())));
-    }
+        copy
+    };
     Some(bytes)
 }
 
@@ -384,7 +529,19 @@ impl AppStore {
         }
     }
 
+    /// Enqueues a coalesced background write of `data.json` so interactive UI frames never block on fsync.
     pub fn save_now(&self) {
+        if self.read_only {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.data) {
+            BgDiskWriter::global().enqueue(self.path.clone(), BgWriteOp::Plain(json.into_bytes()));
+        }
+    }
+
+    /// Flushes pending background writes and writes `data.json` synchronously (used on clean shutdown).
+    pub fn save_sync(&self) {
+        flush_background_writes();
         if self.read_only {
             return;
         }

@@ -5,6 +5,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use mochi_winrt::calendar::{CalendarEvent, CalendarInfo};
+use mochi_winrt::error::{GoogleError, UpdateError};
 use mochi_winrt::google::GoogleAuth;
 use mochi_winrt::paths::AppPaths;
 use mochi_winrt::tasks::{RemoteTask, TaskListInfo};
@@ -20,12 +21,12 @@ use super::{SettingsState, WM_GOOGLE_DONE, WM_SETTINGS_ASYNC};
 
 pub(super) enum SettingsAsyncResult {
     UpdatesChecked(Option<String>),
-    UpdateInstallDone(Result<DownloadedUpdate, String>),
+    UpdateInstallDone(Result<DownloadedUpdate, UpdateError>),
     WeatherSearched(Vec<WeatherPlace>),
     WeatherLocated(Option<(f64, f64)>),
     WeatherFetched(Option<WeatherReport>),
-    CalendarSynced(Result<(Vec<CalendarInfo>, Vec<CalendarEvent>), String>),
-    TasksSynced(Result<(Vec<TaskListInfo>, String, Vec<RemoteTask>), String>),
+    CalendarSynced(Result<(Vec<CalendarInfo>, Vec<CalendarEvent>), GoogleError>),
+    TasksSynced(Result<(Vec<TaskListInfo>, String, Vec<RemoteTask>), GoogleError>),
 }
 
 pub(super) fn start_google_oauth(
@@ -41,7 +42,7 @@ pub(super) fn start_google_oauth(
         let res = app
             .google_auth
             .lock()
-            .map_err(|_| "lock".to_string())
+            .map_err(|_| GoogleError::LockPoisoned)
             .and_then(|mut g| g.begin_oauth(&wanted, lang));
         (lang, res)
     }) else {
@@ -56,21 +57,23 @@ pub(super) fn start_google_oauth(
             st.google_rx = Some(rx);
             st.google_status = Some((lang.strings().google_continue_in_browser.to_string(), false));
             let hwnd_raw = st.hwnd.0 as usize;
-            std::thread::spawn(move || {
-                let res = session
-                    .wait_and_exchange(cancel_bg, lang)
-                    .map(|doc| (doc, wanted, enable_tasks));
-                let _ = tx.send(res);
-                // SAFETY: Notifying Settings window that OAuth finished.
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut _)),
-                        WM_GOOGLE_DONE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            });
+            let _ = std::thread::Builder::new()
+                .name("mochi-oauth-wait".to_string())
+                .spawn(move || {
+                    let res = session
+                        .wait_and_exchange(cancel_bg, lang)
+                        .map(|doc| (doc, wanted, enable_tasks));
+                    let _ = tx.send(res);
+                    // SAFETY: Notifying Settings window that OAuth finished.
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut _)),
+                            WM_GOOGLE_DONE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
         }
         Err(err) => {
             let dir = AppPaths::data_dir();

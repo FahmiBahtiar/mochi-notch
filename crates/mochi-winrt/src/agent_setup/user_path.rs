@@ -23,7 +23,7 @@ pub struct UserPath;
 impl UserPath {
     const KEY: &str = "Environment";
 
-    fn entries() -> Result<Vec<String>, String> {
+    fn entries() -> Result<Vec<String>, crate::error::ServiceError> {
         let sub = to_wide(Self::KEY);
         let val = to_wide("Path");
         let mut hkey = Default::default();
@@ -41,10 +41,15 @@ impl UserPath {
             return Ok(Vec::new());
         }
         if open_err.is_err() {
-            return Err(format!("RegOpenKeyExW failed: {}", open_err.0));
+            return Err(crate::error::ServiceError::Message(format!(
+                "RegOpenKeyExW failed: {}",
+                open_err.0
+            )));
         }
 
-        let mut out = Err("RegQueryValueExW exceeded retry limit".to_string());
+        let mut out = Err(crate::error::ServiceError::Message(
+            "RegQueryValueExW exceeded retry limit".to_string(),
+        ));
         for _ in 0..4 {
             let mut bytes = 0u32;
             // SAFETY: Querying required buffer size.
@@ -63,7 +68,10 @@ impl UserPath {
                 break;
             }
             if size_err.is_err() {
-                out = Err(format!("RegQueryValueExW size failed: {}", size_err.0));
+                out = Err(crate::error::ServiceError::Message(format!(
+                    "RegQueryValueExW size failed: {}",
+                    size_err.0
+                )));
                 break;
             }
             let mut buf = vec![0u16; (bytes as usize).div_ceil(2) + 1];
@@ -87,7 +95,10 @@ impl UserPath {
                 break;
             }
             if read_err.is_err() {
-                out = Err(format!("RegQueryValueExW read failed: {}", read_err.0));
+                out = Err(crate::error::ServiceError::Message(format!(
+                    "RegQueryValueExW read failed: {}",
+                    read_err.0
+                )));
                 break;
             }
             let len = (actual as usize / 2).min(buf.len());

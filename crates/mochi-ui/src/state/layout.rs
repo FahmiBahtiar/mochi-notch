@@ -4,14 +4,14 @@ use chrono::{Local, Timelike};
 
 use mochi_winrt::mochi_spring;
 
-use crate::d2d::{D2dFactories, FontKind};
+use crate::d2d::{D2dFactories, FontKind, TextStyle};
 use crate::features::companion::state::CompanionMode;
 
 use super::{
     BUBBLE_GAP, BUBBLE_WIDTH, COMPACT_AMBIENT, COMPACT_IDLE, COMPACT_IDLE_TIMER,
     COMPACT_IDLE_WEATHER, COMPACT_IDLE_WITH_COMPANION, COMPACT_RADIUS, EAR, EXPANDED_RADIUS,
     EXPANDED_SHORT, EXPANDED_WIDE, HUD_HEIGHT, HUD_MIN_WIDTH, NEWS_WIDTH, NotchApp, NotchPage,
-    PEEK_HEIGHT, PEEK_WIDTH, PRIVACY_GAP, TAB_GAP, TAB_INACTIVE_W,
+    PEEK_HEIGHT, PEEK_WIDTH, PRIVACY_GAP, TAB_COUNT, TAB_GAP, TAB_INACTIVE_W,
 };
 
 impl NotchApp {
@@ -34,8 +34,10 @@ impl NotchApp {
             self.title_reveal_at = Some(Instant::now() + Duration::from_millis(450));
         } else {
             self.header_cozmo.stop();
-            self.tab_hover_anim = [0.0; 10];
+            self.tab_hover_anim = [0.0; TAB_COUNT];
             self.gear_hover_anim = 0.0;
+            self.action_slider_drag = None;
+            self.action_confirm = None;
             self.title_reveal_at = None;
             self.title_marquee_active = false;
             self.title_marquee_offset = 0.0;
@@ -57,7 +59,17 @@ impl NotchApp {
             self.focus_picker_open = false;
         }
         self.update_targets(factories);
-        if !expanded {
+        self.sync_sysinfo_active();
+        if expanded {
+            if self.page == NotchPage::Action {
+                if let Some(ref svc) = self.action_service {
+                    svc.refresh();
+                }
+                if let Some(ref svc) = self.audio_service {
+                    svc.refresh_render_state();
+                }
+            }
+        } else {
             self.show_next_hud(factories);
             self.update_companion();
         }
@@ -75,38 +87,60 @@ impl NotchApp {
             7 => s.tab_notifications,
             8 => s.tab_clipboard,
             9 => s.tab_weather,
+            10 => s.tab_action,
+            11 => s.tab_system,
             _ => s.tab_media,
         }
     }
 
     pub fn tab_active_width(&self, idx: usize, factories: Option<&D2dFactories>) -> f64 {
+        let key = (self.lang, factories.is_some());
+        if self.tab_active_widths_key == Some(key) {
+            return self.tab_active_widths[idx];
+        }
+        self.measure_tab_active_width(idx, factories)
+    }
+
+    fn measure_tab_active_width(&self, idx: usize, factories: Option<&D2dFactories>) -> f64 {
         let label = self.tab_label(idx);
         let lw = if let Some(f) = factories {
             f64::from(
-                f.measure_text(label, FontKind::Ui, 11.0, true, false, 100.0, false)
-                    .0,
+                f.measure_text(
+                    label,
+                    100.0,
+                    TextStyle::measure(FontKind::Ui, 11.0).semibold(),
+                )
+                .0,
             )
         } else {
             label.chars().count() as f64 * 6.2
         };
-        (22.0 + lw + 10.0).clamp(54.0, 96.0)
+        (24.0 + lw + 12.0).clamp(54.0, 92.0)
+    }
+
+    pub fn ensure_tab_active_widths(&mut self, factories: Option<&D2dFactories>) {
+        let key = (self.lang, factories.is_some());
+        if self.tab_active_widths_key == Some(key) {
+            return;
+        }
+        for i in 0..TAB_COUNT {
+            self.tab_active_widths[i] = self.measure_tab_active_width(i, factories);
+        }
+        self.tab_active_widths_key = Some(key);
     }
 
     pub fn sync_tab_dock_targets(&mut self, factories: Option<&D2dFactories>) {
+        self.ensure_tab_active_widths(factories);
         let active = self.page as usize;
-        let active_group = usize::from(active >= 5);
         let mut x = 0.0;
-        for i in 0..10 {
-            if i == 5 {
-                x = 0.0;
-            }
+        for i in 0..TAB_COUNT {
             let w = if i == active {
-                self.tab_active_width(i, factories)
+                self.tab_active_widths[i]
             } else {
                 TAB_INACTIVE_W
             };
             self.tab_slot_w[i].target = w;
-            if i == active && usize::from(i >= 5) == active_group {
+            if i == active {
                 self.tab_pill_x.target = x;
                 self.tab_pill_w.target = w;
             }
@@ -127,15 +161,21 @@ impl NotchApp {
         self.pray_search_focused = false;
         self.pray_picker_open = false;
         self.focus_picker_open = false;
+        self.action_slider_drag = None;
+        self.action_confirm = None;
         self.update_targets(factories);
         self.sync_tab_dock_targets(factories);
+        self.sync_sysinfo_active();
+        if self.expanded && page == NotchPage::Action {
+            if let Some(ref svc) = self.action_service {
+                svc.refresh();
+            }
+            if let Some(ref svc) = self.audio_service {
+                svc.refresh_render_state();
+            }
+        }
         let animate = self.expand.value > 0.01 && !self.reduce_motion;
         if animate {
-            if usize::from((prev as usize) >= 5) != usize::from((page as usize) >= 5) {
-                self.tab_pill_x.snap();
-                self.tab_pill_w.value = TAB_INACTIVE_W;
-                self.tab_pill_w.velocity = 0.0;
-            }
             self.tab_bounce_t = 0.0;
             self.page_slide_dir = if page > prev { 1.0 } else { -1.0 };
             self.page_slide_t = 0.0;
@@ -152,18 +192,7 @@ impl NotchApp {
     }
 
     pub fn step_page(&mut self, delta: i32, factories: Option<&D2dFactories>) {
-        let pages = [
-            NotchPage::Media,
-            NotchPage::Agenda,
-            NotchPage::Focus,
-            NotchPage::Water,
-            NotchPage::Pray,
-            NotchPage::Tasks,
-            NotchPage::Shelf,
-            NotchPage::Notifications,
-            NotchPage::Clipboard,
-            NotchPage::Weather,
-        ];
+        let pages = NotchPage::ALL;
         let cur = self.page as isize;
         let next = (cur + delta as isize).rem_euclid(pages.len() as isize) as usize;
         self.select_page(pages[next], factories);
@@ -180,6 +209,8 @@ impl NotchApp {
             "notifications" | "alerts" | "notifikasi" => NotchPage::Notifications,
             "clipboard" | "clip" | "riwayat" => NotchPage::Clipboard,
             "weather" | "cuaca" => NotchPage::Weather,
+            "action" | "actions" | "aksi" | "controls" => NotchPage::Action,
+            "system" | "sys" | "sistem" | "stats" => NotchPage::System,
             _ => NotchPage::Media,
         };
         self.select_page(page, factories);
@@ -236,7 +267,9 @@ impl NotchApp {
             | NotchPage::Shelf
             | NotchPage::Notifications
             | NotchPage::Clipboard
-            | NotchPage::Weather => EXPANDED_WIDE,
+            | NotchPage::Weather
+            | NotchPage::Action
+            | NotchPage::System => EXPANDED_WIDE,
             NotchPage::Media if has_lyrics => EXPANDED_WIDE,
             _ => EXPANDED_SHORT,
         };
@@ -285,9 +318,7 @@ impl NotchApp {
             s.damping_ratio = motion.damping_ratio;
         }
 
-        self.width.target = target.0;
-        self.height.target = target.1;
-        self.radius.target = if self.expanded {
+        let radius_target = if self.expanded {
             EXPANDED_RADIUS
         } else if show_news {
             22.0
@@ -296,14 +327,32 @@ impl NotchApp {
         } else {
             COMPACT_RADIUS
         };
-        self.expand.target = if self.expanded { 1.0 } else { 0.0 };
-        self.hud.target = if show_hud || show_news { 1.0 } else { 0.0 };
-        self.ambient.target = if ambient { 1.0 } else { 0.0 };
-        self.bubble.target = if self.bubble_item.is_some() && !self.expanded {
+        let expand_target = if self.expanded { 1.0 } else { 0.0 };
+        let hud_target = if show_hud || show_news { 1.0 } else { 0.0 };
+        let ambient_target = if ambient { 1.0 } else { 0.0 };
+        let bubble_target = if self.bubble_item.is_some() && !self.expanded {
             1.0
         } else {
             0.0
         };
+        // A refresh that recomputes the same targets has no spring to run.
+        // Flagging it as animating would make the last rendered hit map look
+        // stale forever while collapsed in the blocking idle message loop,
+        // because nothing steps (and clears) the flag in that state.
+        let targets_changed = self.width.target != target.0
+            || self.height.target != target.1
+            || self.radius.target != radius_target
+            || self.expand.target != expand_target
+            || self.hud.target != hud_target
+            || self.ambient.target != ambient_target
+            || self.bubble.target != bubble_target;
+        self.width.target = target.0;
+        self.height.target = target.1;
+        self.radius.target = radius_target;
+        self.expand.target = expand_target;
+        self.hud.target = hud_target;
+        self.ambient.target = ambient_target;
+        self.bubble.target = bubble_target;
 
         if self.expanded && self.page == NotchPage::Media && self.media_state.is_none() {
             self.idle_companion.perch();
@@ -311,9 +360,17 @@ impl NotchApp {
             self.idle_companion.stop();
         }
 
-        self.fit_window(false);
-        self.animating = true;
-        self.dirty = true;
+        let (old_w, old_h) = (self.window_w, self.window_h);
+        if targets_changed || self.animating {
+            self.fit_window(false);
+        }
+        if targets_changed
+            || (self.window_w - old_w).abs() > 0.5
+            || (self.window_h - old_h).abs() > 0.5
+        {
+            self.animating = true;
+            self.dirty = true;
+        }
     }
 
     pub fn fit_window(&mut self, allow_shrink: bool) {
@@ -361,7 +418,8 @@ impl NotchApp {
         self.window_h = h;
     }
 
-    pub fn set_compact_text(&mut self, text: String) {
+    pub fn set_compact_text(&mut self, text: impl Into<String>) {
+        let text = text.into();
         if self.compact_swap_phase > 0.0 && self.compact_swap_phase < 1.0 {
             self.compact_incoming = Some(text);
             return;
@@ -398,6 +456,7 @@ impl NotchApp {
         }
         self.last_clock_minute = minute_key;
         let time = format!("{:02}:{:02}", now.hour(), now.minute());
+        self.clock_text.clone_from(&time);
         let upcoming_ev = if self.store.data.settings.calendar_in_compact {
             self.calendar_events
                 .iter()

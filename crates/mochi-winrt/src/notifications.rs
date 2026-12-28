@@ -1,6 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, NaiveDateTime, Utc};
@@ -12,7 +12,27 @@ use windows::UI::Notifications::{
     KnownNotificationBindings, NotificationKinds, UserNotification,
     UserNotificationChangedEventArgs,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+use crate::raii::{ComGuard, WatcherHandle};
+
+enum NotifCmd {
+    Remove(u32),
+    ClearAll,
+}
+
+#[derive(Default)]
+struct WakeState {
+    dirty: bool,
+    cmds: VecDeque<NotifCmd>,
+}
+
+type SharedWake = Arc<(Mutex<WakeState>, Condvar)>;
+
+static ACTIVE_NOTIF_WAKE: OnceLock<Mutex<Option<SharedWake>>> = OnceLock::new();
+
+fn active_wake_slot() -> &'static Mutex<Option<SharedWake>> {
+    ACTIVE_NOTIF_WAKE.get_or_init(|| Mutex::new(None))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationAccess {
@@ -132,15 +152,17 @@ fn map_access(status: UserNotificationListenerAccessStatus) -> NotificationAcces
 pub fn start_notification_watcher(
     stop: Arc<AtomicBool>,
     on_event: Arc<dyn Fn(NotificationEvent) + Send + Sync>,
-) {
+) -> WatcherHandle {
+    let wake_pair: SharedWake = Arc::new((Mutex::new(WakeState::default()), Condvar::new()));
+    let wake_thread = Arc::clone(&wake_pair);
+    let wake_handle = Arc::clone(&wake_pair);
+    let stop_handle = Arc::clone(&stop);
+
     let _ = std::thread::Builder::new()
         .name("mochi-notifications".to_string())
         .stack_size(256 * 1024)
         .spawn(move || {
-            // SAFETY: Initializing MTA COM on background WinRT listener thread.
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
+            let _com = ComGuard::mta();
             let Ok(listener) = UserNotificationListener::Current() else {
                 on_event(NotificationEvent::Access(NotificationAccess::Unavailable));
                 return;
@@ -161,6 +183,10 @@ pub fn start_notification_watcher(
                 return;
             }
 
+            if let Ok(mut slot) = active_wake_slot().lock() {
+                *slot = Some(Arc::clone(&wake_thread));
+            }
+
             let mut known_ids: HashSet<u32> = HashSet::new();
             if let Some(initial) = fetch_all_toasts(&listener) {
                 for item in &initial {
@@ -169,16 +195,15 @@ pub fn start_notification_watcher(
                 on_event(NotificationEvent::Snapshot(initial));
             }
 
-            let wake_pair = Arc::new((Mutex::new(false), Condvar::new()));
-            let wake_cb = Arc::clone(&wake_pair);
+            let wake_cb = Arc::clone(&wake_thread);
             let token = listener
                 .NotificationChanged(&TypedEventHandler::<
                     UserNotificationListener,
                     UserNotificationChangedEventArgs,
                 >::new(move |_, _| {
                     let (lock, cv) = &*wake_cb;
-                    if let Ok(mut dirty) = lock.lock() {
-                        *dirty = true;
+                    if let Ok(mut st) = lock.lock() {
+                        st.dirty = true;
                         cv.notify_one();
                     }
                     Ok(())
@@ -187,19 +212,43 @@ pub fn start_notification_watcher(
 
             let mut last_sync = Instant::now();
             while !stop.load(Ordering::Relaxed) {
-                let mut woke_by_event = false;
-                let (lock, cv) = &*wake_pair;
-                if let Ok(guard) = lock.lock() {
-                    let (mut g, _) = cv
-                        .wait_timeout_while(guard, Duration::from_secs(5), |d| {
-                            !*d && !stop.load(Ordering::Relaxed)
-                        })
-                        .unwrap_or_else(|e| e.into_inner());
-                    woke_by_event = *g;
-                    *g = false;
-                }
+                let (woke_by_event, pending_cmds) = {
+                    let (lock, cv) = &*wake_thread;
+                    if let Ok(guard) = lock.lock() {
+                        let mut g = if known_ids.is_empty() {
+                            cv.wait_while(guard, |st| {
+                                !st.dirty && st.cmds.is_empty() && !stop.load(Ordering::Relaxed)
+                            })
+                            .unwrap_or_else(|e| e.into_inner())
+                        } else {
+                            let (g, _) = cv
+                                .wait_timeout_while(guard, Duration::from_secs(30), |st| {
+                                    !st.dirty && st.cmds.is_empty() && !stop.load(Ordering::Relaxed)
+                                })
+                                .unwrap_or_else(|e| e.into_inner());
+                            g
+                        };
+                        let dirty = std::mem::take(&mut g.dirty);
+                        let cmds: Vec<NotifCmd> = g.cmds.drain(..).collect();
+                        (dirty, cmds)
+                    } else {
+                        break;
+                    }
+                };
                 if stop.load(Ordering::Relaxed) {
                     break;
+                }
+                for cmd in pending_cmds {
+                    match cmd {
+                        NotifCmd::Remove(id) => {
+                            let _ = listener.RemoveNotification(id);
+                            known_ids.remove(&id);
+                        }
+                        NotifCmd::ClearAll => {
+                            let _ = listener.ClearNotifications();
+                            known_ids.clear();
+                        }
+                    }
                 }
                 if !woke_by_event
                     && (known_ids.is_empty() || last_sync.elapsed() < Duration::from_secs(30))
@@ -226,32 +275,69 @@ pub fn start_notification_watcher(
                 }
             }
 
+            if let Ok(mut slot) = active_wake_slot().lock()
+                && slot
+                    .as_ref()
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &wake_thread))
+            {
+                *slot = None;
+            }
             if let Some(tok) = token {
                 let _ = listener.RemoveNotificationChanged(tok);
             }
         });
+
+    WatcherHandle::new(move || {
+        stop_handle.store(true, Ordering::Relaxed);
+        let (lock, cv) = &*wake_handle;
+        if let Ok(_g) = lock.lock() {
+            cv.notify_all();
+        }
+    })
+}
+
+fn dispatch_notif_cmd(cmd: NotifCmd) -> bool {
+    let wake = active_wake_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().cloned());
+    if let Some(wake) = wake {
+        let (lock, cv) = &*wake;
+        if let Ok(mut st) = lock.lock() {
+            st.cmds.push_back(cmd);
+            cv.notify_one();
+            return true;
+        }
+    }
+    false
 }
 
 pub fn remove_windows_notification(win_id: u32) {
-    std::thread::spawn(move || {
-        // SAFETY: Initializing MTA COM on short-lived worker thread.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        if let Ok(listener) = UserNotificationListener::Current() {
-            let _ = listener.RemoveNotification(win_id);
-        }
-    });
+    if dispatch_notif_cmd(NotifCmd::Remove(win_id)) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("mochi-notif-remove".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let _com = ComGuard::mta();
+            if let Ok(listener) = UserNotificationListener::Current() {
+                let _ = listener.RemoveNotification(win_id);
+            }
+        });
 }
 
 pub fn clear_windows_notifications() {
-    std::thread::spawn(|| {
-        // SAFETY: Initializing MTA COM on short-lived worker thread.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        if let Ok(listener) = UserNotificationListener::Current() {
-            let _ = listener.ClearNotifications();
-        }
-    });
+    if dispatch_notif_cmd(NotifCmd::ClearAll) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("mochi-notif-clear".to_string())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let _com = ComGuard::mta();
+            if let Ok(listener) = UserNotificationListener::Current() {
+                let _ = listener.ClearNotifications();
+            }
+        });
 }

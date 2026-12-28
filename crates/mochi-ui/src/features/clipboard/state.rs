@@ -68,7 +68,7 @@ impl NotchApp {
         }
         self.sort_and_trim_clipboard();
         if had_legacy && persist {
-            self.sync_clipboard_store();
+            self.sync_clipboard_store(true);
         }
     }
 
@@ -100,30 +100,33 @@ impl NotchApp {
         }
     }
 
-    fn sync_clipboard_store(&mut self) {
-        let entries: Vec<ClipboardEntryData> = self
-            .clipboard_items
-            .iter()
-            .filter_map(|item| match &item.payload {
-                ClipboardPayload::Text(t) if t.len() <= 16 * 1024 => Some(ClipboardEntryData {
-                    text: t.clone(),
-                    pinned: item.pinned,
-                    at: item.at.format("%Y-%m-%dT%H:%M:%S").to_string(),
-                }),
-                _ => None,
-            })
-            .take(30)
-            .collect();
+    fn sync_clipboard_store(&mut self, legacy_migrated: bool) {
         // Never persist clipboard text in plaintext inside data.json.
+        let cleared_legacy = !self.store.data.clipboard.is_empty();
         self.store.data.clipboard.clear();
         if !cfg!(test) && self.bench.is_none() && self.shots_dir.is_none() {
+            let entries: Vec<ClipboardEntryData> = self
+                .clipboard_items
+                .iter()
+                .filter_map(|item| match &item.payload {
+                    ClipboardPayload::Text(t) if t.len() <= 16 * 1024 => Some(ClipboardEntryData {
+                        text: t.clone(),
+                        pinned: item.pinned,
+                        at: item.at.format("%Y-%m-%dT%H:%M:%S").to_string(),
+                    }),
+                    _ => None,
+                })
+                .take(30)
+                .collect();
             if entries.is_empty() {
-                SecretFile::delete(&AppPaths::clipboard_file());
+                SecretFile::delete_async(AppPaths::clipboard_file());
             } else {
-                SecretFile::write(&AppPaths::clipboard_file(), &entries);
+                SecretFile::write_async(AppPaths::clipboard_file(), &entries);
             }
         }
-        self.store_dirty_at = Some(Instant::now() + Duration::from_millis(500));
+        if legacy_migrated || cleared_legacy {
+            self.store_dirty_at = Some(Instant::now() + Duration::from_millis(500));
+        }
     }
 
     pub fn capture_clipboard_payload(
@@ -159,9 +162,12 @@ impl NotchApp {
             } else {
                 self.clipboard_items.iter().take_while(|x| x.pinned).count()
             };
+            let is_text = matches!(item.kind, ClipboardKind::Text);
             self.clipboard_items.insert(insert_at, item);
             self.clipboard_selected = insert_at;
-            self.sync_clipboard_store();
+            if is_text {
+                self.sync_clipboard_store(false);
+            }
             self.dirty = true;
             return;
         }
@@ -228,11 +234,14 @@ impl NotchApp {
             }
         };
 
+        let is_text = matches!(item.kind, ClipboardKind::Text);
         let insert_at = self.clipboard_items.iter().take_while(|x| x.pinned).count();
         self.clipboard_items.insert(insert_at, item);
         self.sort_and_trim_clipboard();
         self.clipboard_selected = insert_at.min(self.clipboard_items.len().saturating_sub(1));
-        self.sync_clipboard_store();
+        if is_text {
+            self.sync_clipboard_store(false);
+        }
         self.dirty = true;
     }
 
@@ -255,24 +264,29 @@ impl NotchApp {
             return;
         }
         let id = self.clipboard_items[idx].id;
+        let is_text = matches!(self.clipboard_items[idx].kind, ClipboardKind::Text);
         self.clipboard_items[idx].pinned = !self.clipboard_items[idx].pinned;
         self.sort_and_trim_clipboard();
         if let Some(new_idx) = self.clipboard_items.iter().position(|x| x.id == id) {
             self.clipboard_selected = new_idx;
         }
-        self.sync_clipboard_store();
+        if is_text {
+            self.sync_clipboard_store(false);
+        }
         self.dirty = true;
     }
 
     pub fn remove_clipboard_item(&mut self, idx: usize) {
         if idx < self.clipboard_items.len() {
-            self.clipboard_items.remove(idx);
+            let removed = self.clipboard_items.remove(idx);
             if self.clipboard_items.is_empty() {
                 self.clipboard_selected = 0;
             } else if self.clipboard_selected >= self.clipboard_items.len() {
                 self.clipboard_selected = self.clipboard_items.len() - 1;
             }
-            self.sync_clipboard_store();
+            if matches!(removed.kind, ClipboardKind::Text) {
+                self.sync_clipboard_store(false);
+            }
             self.dirty = true;
         }
     }
@@ -286,7 +300,7 @@ impl NotchApp {
         }
         self.clipboard_scroll = 0.0;
         self.clipboard_selected = 0;
-        self.sync_clipboard_store();
+        self.sync_clipboard_store(false);
         self.dirty = true;
     }
 }

@@ -11,33 +11,86 @@ use windows_numerics::Matrix3x2;
 
 use mochi_winrt::mochi_spring;
 
-use crate::d2d::{D2dFactories, D2dSurface, FontKind, HAlign, VAlign};
+pub(crate) use crate::d2d::RectF;
+use crate::d2d::{D2dFactories, D2dSurface, FontKind, HAlign, TextStyle, VAlign};
 use crate::features::companion::render::{draw_companion_sprite, draw_robo_visor};
 use crate::features::companion::state::CompanionAnimator;
 use crate::features::hud::render::{draw_compact_view, draw_hud_view, draw_news_view};
 use crate::state::{
-    EAR, EXPANDED_SHORT, EXPANDED_WIDE, EXPANDED_WIDTH, HoverTarget, NotchApp, NotchPage,
+    BUBBLE_GAP, EAR, EXPANDED_SHORT, EXPANDED_WIDE, EXPANDED_WIDTH, HoverTarget, NotchApp,
+    NotchPage,
 };
 use crate::theme::{
-    CAMERA_BRUSH, Color, MICROPHONE_BRUSH, NOTCH_BLACK, TEXT_PRIMARY, TEXT_SECONDARY,
+    CAMERA_BRUSH, GLASS_BODY_BOTTOM, GLASS_BODY_TOP, GLASS_RIM, MICROPHONE_BRUSH, SIGNAL_AMBER,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 use activity_panel::draw_activity_panel;
 use bubble::draw_bubble;
 use header::draw_expanded_view;
 
-#[derive(Debug, Clone, Copy)]
-pub struct RectF {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
+pub(crate) struct RenderCtx<'a> {
+    pub factories: &'a D2dFactories,
+    pub surf: &'a mut D2dSurface,
+    pub hits: &'a mut HitMap,
+    pub interactive: bool,
 }
 
-impl RectF {
-    pub fn contains(self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+/// The window geometry a `HitMap` was built at, in client DIP coordinates.
+///
+/// `hit_test` callers may run without a render having just happened (OS-level
+/// `WM_NCHITTEST`, timer-driven click-through sync), so a map describing
+/// rectangles from a previous size/position would report hover targets that are
+/// no longer under the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HitMapOrigin {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub scale: f64,
+}
+
+impl HitMapOrigin {
+    pub fn from_window(x: i32, y: i32, window_w: f64, window_h: f64, scale: f64) -> Self {
+        Self {
+            x,
+            y,
+            w: window_w.max(1.0).round() as i32,
+            h: window_h.max(1.0).round() as i32,
+            scale,
+        }
     }
+
+    pub fn matches(&self, x: i32, y: i32, w: i32, h: i32, scale: f64) -> bool {
+        self.x == x
+            && self.y == y
+            && self.w == w
+            && self.h == h
+            && (self.scale - scale).abs() <= 0.001
+    }
+}
+
+/// True when `hit_test` must refuse to answer because the map is stale.
+///
+/// Hit testing is only meaningful while the notch window has actually rendered
+/// at its current geometry; during the expand/collapse spring the map still
+/// holds targets from the frame that is animating away.
+pub fn hits_are_usable(
+    origin: &HitMapOrigin,
+    window_w: f64,
+    window_h: f64,
+    window_origin: (i32, i32),
+    window_scale: f64,
+    animating: bool,
+) -> bool {
+    origin.matches(
+        window_origin.0,
+        window_origin.1,
+        (window_w.max(1.0)).round() as i32,
+        (window_h.max(1.0)).round() as i32,
+        window_scale,
+    ) && !animating
 }
 
 #[derive(Default)]
@@ -47,10 +100,23 @@ pub struct HitMap {
     pub bubble_rect: Option<RectF>,
     pub panel_rect: Option<RectF>,
     pub progress_rect: Option<RectF>,
+    pub action_vol_rect: Option<RectF>,
+    pub action_bright_rect: Option<RectF>,
     pub scroll_rect: Option<RectF>,
 }
 
 impl HitMap {
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.notch_rect = None;
+        self.bubble_rect = None;
+        self.panel_rect = None;
+        self.progress_rect = None;
+        self.action_vol_rect = None;
+        self.action_bright_rect = None;
+        self.scroll_rect = None;
+    }
+
     pub fn push(&mut self, rect: RectF, target: HoverTarget) {
         self.items.push((rect, target));
     }
@@ -76,6 +142,17 @@ impl HitMap {
 
 pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2dSurface) -> HitMap {
     let mut hits = HitMap::default();
+    render_notch_into(app, factories, surf, &mut hits);
+    hits
+}
+
+pub fn render_notch_into(
+    app: &mut NotchApp,
+    factories: &D2dFactories,
+    surf: &mut D2dSurface,
+    hits: &mut HitMap,
+) {
+    hits.clear();
     let cx = (app.window_w / 2.0) as f32;
     let width = app.width.value.max(24.0);
     let height = app.height.value.max(14.0);
@@ -86,9 +163,8 @@ pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2d
     let notch_outer_x = notch_x - EAR as f32;
     let no_shadow = app.bench_variant.as_deref() == Some("no-shadow");
 
-    let progress = app.expand.value;
+    let progress = app.expand.value.clamp(0.0, 1.0);
     let op = mochi_spring::port::compute_frame_opacities(
-        app.expanded,
         progress,
         app.hud.value,
         app.ambient.value,
@@ -102,39 +178,70 @@ pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2d
     let under_overlay = compact_opacity * (1.0 - overlay);
 
     // 1. Bubble (drawn first so it slides out from under the notch)
-    draw_bubble(
-        app,
-        factories,
-        surf,
-        &mut hits,
-        cx,
-        width,
-        compact_opacity,
-        no_shadow,
-    );
+    {
+        let mut ctx = RenderCtx {
+            factories,
+            surf,
+            hits,
+            interactive: progress > 0.7,
+        };
+        draw_bubble(app, &mut ctx, cx, width, compact_opacity, no_shadow);
 
-    // 2. ActivityPanel (beside or below open notch)
-    draw_activity_panel(
-        app, factories, surf, &mut hits, cx, width, notch_x, w, h, progress, no_shadow,
-    );
+        // 2. ActivityPanel (beside or below open notch)
+        draw_activity_panel(
+            app,
+            &mut ctx,
+            RectF::new(notch_x, 0.0, w, h),
+            width,
+            progress,
+            no_shadow,
+        );
+    }
 
     // 3. Main Notch Shadow + Shape
-    hits.notch_rect = Some(RectF {
+    let notch_rect = RectF::new(notch_x, 0.0, w, h);
+    let mut notch_hit = RectF {
         x: notch_outer_x,
         y: 0.0,
         w: w + 2.0 * EAR as f32,
         h,
-    });
+    };
+    // The `EAR` inflation covers the sculpted notch shoulders, but it also bleeds
+    // into the bands where the bubble and activity panel live. Trim those bands
+    // so panel/bubble controls near the seam keep winning `hit_test`.
+    if app.bubble.value > 0.7
+        && let Some(bub) = hits.bubble_rect
+    {
+        notch_hit.w = (bub.x - notch_hit.x).max(w);
+    }
+    if !app.activities.is_empty() && progress > 0.5 && !app.panel_below {
+        let seam = notch_x + w;
+        let panel_left = seam + BUBBLE_GAP as f32;
+        notch_hit.x = notch_hit.x.min(panel_left);
+        notch_hit.w = (notch_hit.x + notch_hit.w).min(panel_left) - notch_hit.x;
+    }
+    hits.notch_rect = Some(notch_hit);
     if !no_shadow {
-        surf.draw_soft_shadow(notch_x, 0.0, w, h, 28.0, 6.0, 0.45);
+        surf.draw_soft_shadow(notch_rect, 22.0, 5.0, 0.55);
     }
     let notch_geom = factories.build_notch_geometry(width, height, radius);
     if let Some(ref geom) = notch_geom
         && let Ok(g) = geom.cast::<ID2D1Geometry>()
     {
         surf.set_transform(Matrix3x2::translation(notch_outer_x, 0.0));
-        surf.fill_geometry(&g, NOTCH_BLACK);
+        surf.fill_geometry_gradient(&g, GLASS_BODY_TOP, GLASS_BODY_BOTTOM, 0.0, h);
         surf.set_transform(Matrix3x2::identity());
+        surf.draw_notch_contour(
+            &g,
+            RectF::new(notch_outer_x, 0.0, w, h),
+            EAR as f32,
+            GLASS_RIM,
+            1.0,
+        );
+        // No specular fill on the notch silhouette itself: a vertical-only fade
+        // leaves hard side edges against the sculpted ears. The body gradient
+        // plus the rim stroke carry the glass read here; specular sheen is
+        // reserved for the axis-aligned dock/pill surfaces.
     }
 
     // Clip ContentHost to rounded notch geometry when transitioning/sliding/dropping, or fast axis-aligned clip when settled
@@ -151,10 +258,7 @@ pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2d
         && let Ok(g) = geom.cast::<ID2D1Geometry>()
     {
         surf.push_layer_masked(
-            notch_x,
-            0.0,
-            w,
-            h,
+            notch_rect,
             1.0,
             Some(&g),
             Matrix3x2::translation(notch_outer_x, 0.0),
@@ -170,7 +274,7 @@ pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2d
     let compact_fade = (1.0 - approach_vis * 2.2).clamp(0.0, 1.0);
     let compact_vis = under_overlay * (1.0 - ambient) * compact_fade;
     if compact_vis > 0.001 {
-        surf.push_layer(notch_x, 0.0, w, h, compact_vis, None, None);
+        surf.push_layer(notch_rect, compact_vis, None, None);
         draw_compact_view(app, factories, surf, notch_x, w, h);
         surf.pop_layer();
     }
@@ -178,7 +282,7 @@ pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2d
     // 5. AmbientView (Pure Eyes + Kaomoji + Zzz)
     let ambient_vis = under_overlay * ambient;
     if ambient_vis > 0.001 {
-        surf.push_layer(notch_x, 0.0, w, h, ambient_vis, None, None);
+        surf.push_layer(notch_rect, ambient_vis, None, None);
         draw_robo_visor(app, factories, surf, notch_x, w, h);
         if app.visor_sleeping {
             let z_y = 1.0 + (3.0 - app.zzz_step as f32);
@@ -186,20 +290,10 @@ pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2d
             surf.draw_text(
                 factories,
                 "z",
-                notch_x + w - 18.0,
-                z_y,
-                12.0,
-                14.0,
-                FontKind::Ui,
-                9.0,
-                true,
-                TEXT_SECONDARY.with_alpha(z_op),
-                HAlign::Right,
-                VAlign::Top,
-                false,
-                false,
-                false,
-                false,
+                RectF::new(notch_x + w - 18.0, z_y, 12.0, 14.0),
+                TextStyle::new(FontKind::Ui, 9.0, TEXT_SECONDARY.with_alpha(z_op))
+                    .semibold()
+                    .align(HAlign::Right, VAlign::Top),
             );
         }
         surf.pop_layer();
@@ -212,11 +306,8 @@ pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2d
             factories,
             surf,
             notch_geom.as_ref(),
-            cx,
-            notch_x,
             notch_outer_x,
-            w,
-            h,
+            notch_rect,
             approach_vis,
         );
     }
@@ -273,9 +364,9 @@ pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2d
         compact_opacity * overlay
     };
     if hud_op > 0.001
-        && let Some(ref msg) = app.hud_queue.current.clone()
+        && let Some(ref msg) = app.hud_queue.current
     {
-        surf.push_layer(notch_x, 0.0, w, h, hud_op, None, None);
+        surf.push_layer(notch_rect, hud_op, None, None);
         draw_hud_view(app, factories, surf, msg, notch_x, w, h);
         surf.pop_layer();
     }
@@ -287,10 +378,10 @@ pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2d
         0.0
     };
     if news_op > 0.001
-        && let Some(ref report) = app.news_report.clone()
+        && let Some(ref report) = app.news_report
     {
-        surf.push_layer(notch_x, 0.0, w, h, news_op, None, None);
-        draw_news_view(app, factories, surf, report, notch_x, w, h);
+        surf.push_layer(notch_rect, news_op, None, None);
+        draw_news_view(app, factories, surf, report, notch_x, w);
         surf.pop_layer();
     }
 
@@ -303,23 +394,23 @@ pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2d
             | NotchPage::Shelf
             | NotchPage::Notifications
             | NotchPage::Clipboard
-            | NotchPage::Weather => EXPANDED_WIDE.0 as f32,
+            | NotchPage::Weather
+            | NotchPage::Action
+            | NotchPage::System => EXPANDED_WIDE.0 as f32,
             NotchPage::Media if app.lyrics.is_some() => EXPANDED_WIDE.0 as f32,
             _ => EXPANDED_WIDTH as f32,
         };
         let exp_h = EXPANDED_SHORT.1 as f32;
         let ex = cx - exp_w / 2.0;
-        surf.push_layer(ex, 0.0, exp_w, exp_h, expanded_opacity, None, None);
-        draw_expanded_view(
-            app,
+        let exp_rect = RectF::new(ex, 0.0, exp_w, exp_h);
+        surf.push_layer(exp_rect, expanded_opacity, None, None);
+        let mut ctx = RenderCtx {
             factories,
             surf,
-            &mut hits,
-            ex,
-            exp_w,
-            exp_h,
-            progress > 0.7,
-        );
+            hits,
+            interactive: progress > 0.7,
+        };
+        draw_expanded_view(app, &mut ctx, exp_rect);
         surf.pop_layer();
     }
 
@@ -328,45 +419,31 @@ pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2d
     } else {
         surf.pop_clip();
     }
-    hits
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "renders magnetic drag approach overlay"
-)]
 fn draw_drag_approach(
     app: &NotchApp,
     factories: &D2dFactories,
     surf: &mut D2dSurface,
     notch_geom: Option<&windows::Win32::Graphics::Direct2D::ID2D1PathGeometry>,
-    cx: f32,
-    notch_x: f32,
     notch_outer_x: f32,
-    w: f32,
-    h: f32,
+    rect: RectF,
     approach_vis: f32,
 ) {
-    let glow_col = app.accent.lerp(TEXT_PRIMARY, 0.35);
-    let spot_x = app.drag_cursor_dip.map_or(cx, |(x, _)| {
-        (x as f32).clamp(notch_x + 14.0, notch_x + w - 14.0)
-    });
-    surf.fill_radial_glow(
-        spot_x,
-        h - 2.0,
-        84.0,
-        30.0,
-        glow_col.with_alpha(0.45 * approach_vis),
-        Color::argb(0, 0, 0, 0),
-    );
+    let RectF {
+        x: notch_x, w, h, ..
+    } = rect;
+    let glow_col = SIGNAL_AMBER;
     if let Some(geom) = notch_geom
         && let Ok(g) = geom.cast::<ID2D1Geometry>()
     {
-        surf.push_clip(notch_outer_x, 1.5, w + 2.0 * EAR as f32, h);
-        surf.set_transform(Matrix3x2::translation(notch_outer_x, 0.0));
-        surf.draw_geometry(&g, glow_col.with_alpha(0.78 * approach_vis), 1.6, None);
-        surf.set_transform(Matrix3x2::identity());
-        surf.pop_clip();
+        surf.draw_notch_contour(
+            &g,
+            RectF::new(notch_outer_x, 0.0, w, h),
+            EAR as f32,
+            glow_col.with_alpha(0.85 * approach_vis),
+            1.5,
+        );
     }
     let pill_fade = ((approach_vis - 0.25) / 0.75).clamp(0.0, 1.0);
     if pill_fade > 0.01 {
@@ -380,7 +457,7 @@ fn draw_drag_approach(
         }
         peek_anim.eye_scale_x = 1.12;
         peek_anim.eye_scale_y = 1.15;
-        surf.push_layer(notch_x, 0.0, w, h, pill_fade, None, None);
+        surf.push_layer(rect, pill_fade, None, None);
         draw_companion_sprite(
             factories,
             surf,
@@ -392,38 +469,19 @@ fn draw_drag_approach(
         surf.draw_text(
             factories,
             app.lang.strings().shelf_drop_to_keep,
-            notch_x + 38.0,
-            0.0,
-            (w - 76.0).max(40.0),
-            h,
-            FontKind::Ui,
-            13.0,
-            true,
-            TEXT_PRIMARY,
-            HAlign::Center,
-            VAlign::Center,
-            false,
-            false,
-            true,
-            false,
+            RectF::new(notch_x + 38.0, 0.0, (w - 76.0).max(40.0), h),
+            TextStyle::new(FontKind::Ui, 13.0, TEXT_PRIMARY)
+                .semibold()
+                .align(HAlign::Center, VAlign::Center)
+                .ellipsis(),
         );
-        surf.draw_text(
+        surf.draw_svg_icon(
             factories,
-            "\u{E896}",
-            notch_x + w - 30.0,
-            bob,
-            18.0,
-            h,
-            FontKind::Icon,
+            "lucide:upload",
+            (notch_x + w - 28.0, (h - 14.0) * 0.5 + bob),
             14.0,
-            false,
-            glow_col.lerp(TEXT_PRIMARY, 0.4),
-            HAlign::Center,
-            VAlign::Center,
-            false,
-            false,
-            false,
-            false,
+            glow_col,
+            1.7,
         );
         surf.pop_layer();
     }

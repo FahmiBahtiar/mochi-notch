@@ -13,6 +13,8 @@ use mochi_winrt::media::MediaService;
 use mochi_winrt::notifications::start_notification_watcher;
 use mochi_winrt::paths::{Glyphs, HudKind, HudMessage};
 use mochi_winrt::pipe::ActivityPipe;
+use mochi_winrt::sysinfo::SystemMonitorService;
+use mochi_winrt::system_actions::SystemActionService;
 use mochi_winrt::tasks::{fetch_google_task_lists, fetch_google_tasks};
 use mochi_winrt::updates::{
     cleanup_old_installers, fetch_latest_release_tag, launch_silent_installer,
@@ -32,7 +34,6 @@ use crate::state::NotchApp;
 use super::{BgEvent, WM_WAKE, WindowHost};
 
 pub(super) fn start_services(host: &mut WindowHost) {
-    std::thread::spawn(cleanup_old_installers);
     let hwnd_raw = host.hwnd.0 as usize;
     let wake = move || {
         // SAFETY: Posting wake message to UI thread.
@@ -52,12 +53,25 @@ pub(super) fn start_services(host: &mut WindowHost) {
         wake();
     }));
 
-    let (live_lang, stop, auth_arc, online_sync) = match host.app.try_borrow() {
+    let (
+        live_lang,
+        stop,
+        auth_arc,
+        online_sync,
+        sysinfo_poll_ms,
+        copilot_hooks_initialized,
+        activities_enabled,
+        is_prod_run,
+    ) = match host.app.try_borrow() {
         Ok(a) => (
             a.live_lang.clone(),
             Arc::clone(&a.stop_flag),
             Arc::clone(&a.google_auth),
             Arc::clone(&a.online_sync),
+            a.store.data.settings.sysinfo_poll_ms,
+            a.store.data.settings.copilot_hooks_initialized,
+            a.store.data.settings.activities_enabled,
+            !cfg!(test) && a.bench.is_none() && a.shots_dir.is_none(),
         ),
         Err(_) => return,
     };
@@ -82,7 +96,7 @@ pub(super) fn start_services(host: &mut WindowHost) {
     );
 
     let tx_n = host.bg_tx.clone();
-    start_network_watcher(
+    let net_watcher = start_network_watcher(
         Arc::clone(&stop),
         live_lang,
         Arc::new(move |m, came_back| {
@@ -92,7 +106,7 @@ pub(super) fn start_services(host: &mut WindowHost) {
     );
 
     let tx_c = host.bg_tx.clone();
-    start_camera_watcher(
+    let cam_watcher = start_camera_watcher(
         Arc::clone(&stop),
         Arc::new(move |apps| {
             let _ = tx_c.try_send(BgEvent::Camera(apps));
@@ -101,13 +115,36 @@ pub(super) fn start_services(host: &mut WindowHost) {
     );
 
     let tx_notif = host.bg_tx.clone();
-    start_notification_watcher(
+    let notif_watcher = start_notification_watcher(
         Arc::clone(&stop),
         Arc::new(move |ev| {
             let _ = tx_notif.try_send(BgEvent::SystemNotification(ev));
             wake();
         }),
     );
+
+    host._watchers.push(net_watcher);
+    host._watchers.push(cam_watcher);
+    host._watchers.push(notif_watcher);
+
+    let tx_act = host.bg_tx.clone();
+    let action_svc = SystemActionService::start(
+        Arc::clone(&stop),
+        Arc::new(move |ev| {
+            let _ = tx_act.try_send(BgEvent::SystemAction(ev));
+            wake();
+        }),
+    );
+
+    let tx_sys = host.bg_tx.clone();
+    let sysinfo_svc = SystemMonitorService::start(
+        Arc::clone(&stop),
+        Arc::new(move |snap| {
+            let _ = tx_sys.try_send(BgEvent::SystemSnapshot(snap));
+            wake();
+        }),
+    );
+    sysinfo_svc.set_poll_ms(sysinfo_poll_ms);
 
     let tx_p = host.bg_tx.clone();
     let pipe = ActivityPipe::start(Arc::new(move |line| {
@@ -128,6 +165,36 @@ pub(super) fn start_services(host: &mut WindowHost) {
     let _ = std::thread::Builder::new()
         .name("mochi-online".to_string())
         .spawn(move || {
+            // Run low-priority startup maintenance off the UI thread.
+            cleanup_old_installers();
+            if is_prod_run {
+                let setup = mochi_winrt::agent_setup::AgentSetup::for_this_user();
+                let mut initialized_now = false;
+                let mut copilot_status = setup.status("copilot");
+                if !copilot_hooks_initialized
+                    && activities_enabled
+                    && mochi_winrt::agent_setup::AgentSetup::has_cli()
+                    && copilot_status == mochi_winrt::agent_setup::AgentStatus::Off
+                {
+                    if setup.set("copilot", true).is_ok() {
+                        copilot_status = mochi_winrt::agent_setup::AgentStatus::On;
+                    }
+                    initialized_now = true;
+                } else if copilot_status == mochi_winrt::agent_setup::AgentStatus::On {
+                    setup.upgrade_copilot_if_needed();
+                }
+                if setup.status("cursor") == mochi_winrt::agent_setup::AgentStatus::On {
+                    setup.upgrade_cursor_if_needed();
+                }
+                if setup.status("antigravity") == mochi_winrt::agent_setup::AgentStatus::On {
+                    setup.upgrade_antigravity_if_needed();
+                }
+                let _ = tx_online.try_send(BgEvent::AgentSetupChecked {
+                    copilot_on: copilot_status == mochi_winrt::agent_setup::AgentStatus::On,
+                    initialized_now,
+                });
+                wake();
+            }
             std::thread::sleep(Duration::from_secs(2));
             let mut checked_updates = false;
             let mut last_cal_ids: Option<Vec<String>> = None;
@@ -173,7 +240,7 @@ pub(super) fn start_services(host: &mut WindowHost) {
                     if let Ok((cals, evs)) =
                         fetch_calendars_and_events(&auth_arc, cfg.calendar_ids.as_deref())
                     {
-                        let _ = tx_online.send(BgEvent::CalendarLoaded(cals, evs));
+                        let _ = tx_online.try_send(BgEvent::CalendarLoaded(cals, evs));
                         wake();
                     }
                     last_cal_ids = cfg.calendar_ids.clone();
@@ -187,7 +254,7 @@ pub(super) fn start_services(host: &mut WindowHost) {
                         if let Some(lid) = lid
                             && let Ok(remote) = fetch_google_tasks(&auth_arc, &lid)
                         {
-                            let _ = tx_online.send(BgEvent::TasksLoaded(lists, lid, remote));
+                            let _ = tx_online.try_send(BgEvent::TasksLoaded(lists, lid, remote));
                             wake();
                         }
                     }
@@ -199,7 +266,7 @@ pub(super) fn start_services(host: &mut WindowHost) {
                 }
                 if weather_due && let Some((lat, lon)) = cfg.weather_coords {
                     let rep = fetch_weather(lat, lon, cfg.lang);
-                    let _ = tx_online.send(BgEvent::WeatherLoaded(rep));
+                    let _ = tx_online.try_send(BgEvent::WeatherLoaded(rep));
                     wake();
                     last_weather_cfg = cfg.weather_coords;
                 } else if cfg.weather_coords.is_none() {
@@ -208,7 +275,7 @@ pub(super) fn start_services(host: &mut WindowHost) {
                 if upd_due {
                     checked_updates = true;
                     let tag = fetch_latest_release_tag();
-                    let _ = tx_online.send(BgEvent::UpdateCheckDone {
+                    let _ = tx_online.try_send(BgEvent::UpdateCheckDone {
                         tag,
                         notify_hud: false,
                     });
@@ -233,6 +300,9 @@ pub(super) fn start_services(host: &mut WindowHost) {
     if let Ok(mut app) = host.app.try_borrow_mut() {
         app.media_service = Some(media);
         app.audio_service = Some(audio);
+        app.action_service = Some(action_svc);
+        app.sysinfo_service = Some(sysinfo_svc);
+        app.sync_sysinfo_active();
     }
     host._pipe = Some(pipe);
 }
@@ -278,12 +348,14 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
                         let src = m.source_app.clone();
                         let dur = m.duration_secs;
                         let tk_clone = tk.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(700));
-                            let lyr = svc.find(&title, &artist, &src, dur);
-                            let _ = tx.send(BgEvent::LyricsLoaded(tk_clone, lyr));
-                            post_wake(hwnd_raw);
-                        });
+                        let _ = std::thread::Builder::new()
+                            .name("mochi-lyrics-fetch".to_string())
+                            .spawn(move || {
+                                std::thread::sleep(Duration::from_millis(700));
+                                let lyr = svc.find(&title, &artist, &src, dur);
+                                let _ = tx.try_send(BgEvent::LyricsLoaded(tk_clone, lyr));
+                                post_wake(hwnd_raw);
+                            });
                     }
                 }
             }
@@ -335,7 +407,7 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
             BgEvent::CalendarError(e) => {
                 if let Ok(mut app) = host.app.try_borrow_mut() {
                     app.calendar_fetching = false;
-                    app.calendar_error = Some(e);
+                    app.calendar_error = Some(e.to_string());
                     app.dirty = true;
                 }
             }
@@ -349,7 +421,7 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
                             let ok = app
                                 .google_auth
                                 .lock()
-                                .map_err(|_| "lock".to_string())
+                                .map_err(|_| mochi_winrt::error::GoogleError::LockPoisoned)
                                 .and_then(|mut g| {
                                     g.finish_oauth(
                                         doc,
@@ -365,10 +437,10 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
                                     app.calendar_error = None;
                                     spawn_calendar_refresh(&host.bg_tx, host.hwnd, &mut app);
                                 }
-                                Err(e) => app.calendar_error = Some(e),
+                                Err(e) => app.calendar_error = Some(e.to_string()),
                             }
                         }
-                        Err(e) => app.calendar_error = Some(e),
+                        Err(e) => app.calendar_error = Some(e.to_string()),
                     }
                     app.dirty = true;
                 }
@@ -382,7 +454,7 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
             BgEvent::TasksError(e) => {
                 if let Ok(mut app) = host.app.try_borrow_mut() {
                     app.tasks_syncing = false;
-                    app.tasks_error = Some(e);
+                    app.tasks_error = Some(e.to_string());
                     app.dirty = true;
                 }
             }
@@ -484,7 +556,7 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
                             match launch_silent_installer(&downloaded.installer_path) {
                                 Ok(()) => exit_now = true,
                                 Err(e) => {
-                                    app.update_error = Some(e);
+                                    app.update_error = Some(e.to_string());
                                     let mut msg = HudMessage::new(
                                         Glyphs::BELL,
                                         app.lang.strings().hud_update_failed,
@@ -497,7 +569,7 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
                             }
                         }
                         Err(e) => {
-                            app.update_error = Some(e);
+                            app.update_error = Some(e.to_string());
                             let mut msg =
                                 HudMessage::new(Glyphs::BELL, app.lang.strings().hud_update_failed);
                             msg.warning = true;
@@ -515,6 +587,28 @@ pub(super) fn drain_bg_events(host: &mut WindowHost) -> bool {
             BgEvent::SystemNotification(ev) => {
                 if let Ok(mut app) = host.app.try_borrow_mut() {
                     app.handle_notification_event(ev, Some(&host.factories));
+                }
+            }
+            BgEvent::SystemAction(ev) => {
+                if let Ok(mut app) = host.app.try_borrow_mut() {
+                    app.handle_system_action_event(ev);
+                }
+            }
+            BgEvent::SystemSnapshot(snap) => {
+                if let Ok(mut app) = host.app.try_borrow_mut() {
+                    app.apply_system_snapshot(snap);
+                }
+            }
+            BgEvent::AgentSetupChecked {
+                copilot_on,
+                initialized_now,
+            } => {
+                if let Ok(mut app) = host.app.try_borrow_mut() {
+                    app.copilot_hooks_on = copilot_on;
+                    if initialized_now && !app.store.data.settings.copilot_hooks_initialized {
+                        app.store.data.settings.copilot_hooks_initialized = true;
+                        app.store.save_now();
+                    }
                 }
             }
         }

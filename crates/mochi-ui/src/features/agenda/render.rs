@@ -1,273 +1,144 @@
-use chrono::{Datelike, Local, NaiveDate, Timelike};
+use chrono::{Datelike, Local, Timelike};
 
-use crate::d2d::{D2dFactories, D2dSurface, FontKind, HAlign, VAlign};
+use crate::d2d::{FontKind, HAlign, TextStyle, VAlign};
 use crate::features::companion::render::draw_companion_sprite;
 use crate::features::widgets::render::{draw_icon_button, draw_pill_button};
-use crate::render::{HitMap, RectF};
+use crate::render::{RectF, RenderCtx};
 use crate::state::{HoverTarget, NotchApp};
 use crate::theme::{
-    DIVIDER, INVERSE_FILL, INVERSE_TEXT, SELECTED_FILL, SUBTLE_FILL, TEXT_PRIMARY, TEXT_SECONDARY,
+    HAIRLINE, SIGNAL_AMBER, SIGNAL_INK, SURFACE_HI, SURFACE_STEP, TEXT_HINT, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 
-#[expect(clippy::too_many_arguments, reason = "renders agenda page")]
-pub(crate) fn draw_agenda_page(
-    app: &mut NotchApp,
-    factories: &D2dFactories,
-    surf: &mut D2dSurface,
-    hits: &mut HitMap,
-    px: f32,
-    py: f32,
-    pw: f32,
-    ph: f32,
-    interactive: bool,
-) {
-    let ax = px + 16.0;
-    let ay = py + 2.0;
-    let aw = pw - 32.0;
-    let ah = ph - 14.0;
+pub(crate) fn draw_agenda_page(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, rect: RectF) {
+    let ax = rect.x + 18.0;
+    let ay = rect.y + 2.0;
+    let aw = rect.w - 36.0;
+    let ah = rect.h - 8.0;
     let today = Local::now().date_naive();
 
-    let cal_w = 266.0_f32;
-    let cal_x = ax;
-    let cal_y = ay;
+    // Top Row: Month/Nav Pill (left) + 7-Day Horizontal Week Strip (right)
+    let nav_w = 148.0_f32;
+    let strip_h = 32.0_f32;
     let month_title = format!(
         "{} {}",
         app.lang.month_long(app.calendar_view_month),
         app.calendar_view_year
     );
-    let title_w = (cal_w - 50.0).max(60.0);
+    let title_w = (nav_w - 46.0).max(60.0);
+    let title_rect = RectF::new(ax, ay + 4.0, title_w, 24.0);
     if app.hover == HoverTarget::CalendarToday {
-        surf.fill_rounded_rect(cal_x, cal_y, title_w, 20.0, 6.0, 6.0, SUBTLE_FILL);
+        ctx.surf.fill_rounded_rect(title_rect, 12.0, SURFACE_HI);
     }
-    surf.draw_text(
-        factories,
+    ctx.surf.draw_text(
+        ctx.factories,
         &month_title,
-        cal_x + 6.0,
-        cal_y,
-        title_w - 8.0,
-        20.0,
-        FontKind::Ui,
-        12.0,
-        true,
-        TEXT_PRIMARY,
-        HAlign::Left,
-        VAlign::Center,
-        false,
-        false,
-        true,
-        false,
+        RectF::new(ax + 6.0, ay + 4.0, title_w - 8.0, 24.0),
+        TextStyle::new(FontKind::Ui, 12.0, TEXT_PRIMARY)
+            .semibold()
+            .align(HAlign::Left, VAlign::Center)
+            .ellipsis(),
     );
-    if interactive {
-        hits.push(
-            RectF {
-                x: cal_x,
-                y: cal_y,
-                w: title_w,
-                h: 20.0,
-            },
-            HoverTarget::CalendarToday,
-        );
+    if ctx.interactive {
+        ctx.hits.push(title_rect, HoverTarget::CalendarToday);
     }
-
-    let prev_x = cal_x + cal_w - 44.0;
-    let next_x = cal_x + cal_w - 20.0;
+    let prev_rect = RectF::square(ax + nav_w - 44.0, ay + 5.0, 22.0);
+    let next_rect = RectF::square(ax + nav_w - 22.0, ay + 5.0, 22.0);
     draw_icon_button(
-        factories,
-        surf,
-        prev_x,
-        cal_y,
-        20.0,
-        "\u{E76B}",
-        9.5,
+        ctx.factories,
+        ctx.surf,
+        prev_rect,
+        "lucide:chevron-left",
+        10.5,
         TEXT_SECONDARY,
-        app.hover == HoverTarget::CalendarPrevMonth,
-        app.pressed == HoverTarget::CalendarPrevMonth,
+        (
+            app.hover == HoverTarget::CalendarPrevMonth,
+            app.pressed == HoverTarget::CalendarPrevMonth,
+        ),
     );
     draw_icon_button(
-        factories,
-        surf,
-        next_x,
-        cal_y,
-        20.0,
-        "\u{E76C}",
-        9.5,
+        ctx.factories,
+        ctx.surf,
+        next_rect,
+        "lucide:chevron-right",
+        10.5,
         TEXT_SECONDARY,
-        app.hover == HoverTarget::CalendarNextMonth,
-        app.pressed == HoverTarget::CalendarNextMonth,
+        (
+            app.hover == HoverTarget::CalendarNextMonth,
+            app.pressed == HoverTarget::CalendarNextMonth,
+        ),
     );
-    if interactive {
-        hits.push(
-            RectF {
-                x: prev_x,
-                y: cal_y,
-                w: 20.0,
-                h: 20.0,
-            },
-            HoverTarget::CalendarPrevMonth,
-        );
-        hits.push(
-            RectF {
-                x: next_x,
-                y: cal_y,
-                w: 20.0,
-                h: 20.0,
-            },
-            HoverTarget::CalendarNextMonth,
-        );
+    if ctx.interactive {
+        ctx.hits.push(prev_rect, HoverTarget::CalendarPrevMonth);
+        ctx.hits.push(next_rect, HoverTarget::CalendarNextMonth);
     }
 
-    let col_w = cal_w / 7.0;
-    let wd_y = cal_y + 21.0;
-    let base_sun =
-        today - chrono::Duration::days(i64::from(today.weekday().num_days_from_sunday()));
-    for d in 0..7 {
-        let lbl = app
-            .lang
-            .weekday_initial(base_sun + chrono::Duration::days(d));
-        surf.draw_text(
-            factories,
-            lbl,
-            cal_x + (d as f32) * col_w,
-            wd_y,
-            col_w,
-            14.0,
-            FontKind::Ui,
-            9.5,
-            true,
-            TEXT_SECONDARY,
-            HAlign::Center,
-            VAlign::Center,
-            false,
-            false,
-            false,
-            false,
+    // 7-Day Horizontal Week Strip centered on selected date's week
+    let strip_x = ax + nav_w + 10.0;
+    let strip_w = (aw - nav_w - 10.0).max(280.0);
+    let gap = 6.0_f32;
+    let pill_w = ((strip_w - 6.0 * gap) / 7.0).max(36.0);
+    let sel = app.calendar_selected_date;
+    let week_start = sel - chrono::Duration::days(i64::from(sel.weekday().num_days_from_sunday()));
+    for d in 0..7_i64 {
+        let date = week_start + chrono::Duration::days(d);
+        let dx = strip_x + (d as f32) * (pill_w + gap);
+        let is_today = date == today;
+        let is_selected = date == sel;
+        let has_ev = app.calendar_has_event_on(date);
+        let target = HoverTarget::CalendarDay(date.year(), date.month(), date.day());
+        let hovered = app.hover == target;
+
+        let bg = if is_today {
+            SIGNAL_AMBER
+        } else if is_selected || hovered {
+            SURFACE_HI
+        } else {
+            SURFACE_STEP
+        };
+        let pill_rect = RectF::new(dx, ay, pill_w, strip_h);
+        ctx.surf.fill_rounded_rect(pill_rect, 16.0, bg);
+        if is_selected && !is_today {
+            ctx.surf
+                .draw_rounded_rect(pill_rect, 16.0, SIGNAL_AMBER, 1.2, None);
+        }
+        let wd = app.lang.weekday_short(date);
+        let day_s = date.day().to_string();
+        let lbl = format!("{wd} {day_s}");
+        let fg = if is_today {
+            SIGNAL_INK
+        } else if is_selected {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        };
+        ctx.surf.draw_text(
+            ctx.factories,
+            &lbl,
+            RectF::new(
+                dx + 4.0,
+                ay,
+                pill_w - if has_ev { 12.0 } else { 8.0 },
+                strip_h,
+            ),
+            TextStyle::new(FontKind::Ui, 11.5, fg)
+                .with_semibold(is_today || is_selected)
+                .align(HAlign::Center, VAlign::Center)
+                .tabular(),
         );
-    }
-
-    let grid_y = wd_y + 14.0;
-    let row_h = ((ah - 35.0) / 6.0).clamp(15.0, 18.0);
-    if let Some(first) = NaiveDate::from_ymd_opt(app.calendar_view_year, app.calendar_view_month, 1)
-    {
-        let start_off = i64::from(first.weekday().num_days_from_sunday());
-        for cell in 0..42_i64 {
-            let date = first + chrono::Duration::days(cell - start_off);
-            let col = (cell % 7) as f32;
-            let row = (cell / 7) as f32;
-            let cx = cal_x + col * col_w;
-            let cy = grid_y + row * row_h;
-            let pill_w = (col_w - 8.0).max(22.0);
-            let pill_h = (row_h - 1.5).max(14.0);
-            let pill_x = cx + (col_w - pill_w) * 0.5;
-            let pill_y = cy + (row_h - pill_h) * 0.5;
-            let pill_r = pill_h * 0.5;
-            let in_month = date.month() == app.calendar_view_month;
-            let is_today = date == today;
-            let is_selected = date == app.calendar_selected_date;
-            let target = HoverTarget::CalendarDay(date.year(), date.month(), date.day());
-            let hovered = app.hover == target;
-
-            let has_ev = app.calendar_has_event_on(date);
-            if is_today {
-                surf.fill_rounded_rect(
-                    pill_x,
-                    pill_y,
-                    pill_w,
-                    pill_h,
-                    pill_r,
-                    pill_r,
-                    INVERSE_FILL,
-                );
-            } else if is_selected {
-                surf.fill_rounded_rect(
-                    pill_x,
-                    pill_y,
-                    pill_w,
-                    pill_h,
-                    pill_r,
-                    pill_r,
-                    SELECTED_FILL,
-                );
-                surf.draw_rounded_rect(
-                    pill_x, pill_y, pill_w, pill_h, pill_r, pill_r, app.accent, 1.1, None,
-                );
-            } else if hovered {
-                surf.fill_rounded_rect(pill_x, pill_y, pill_w, pill_h, pill_r, pill_r, SUBTLE_FILL);
-            }
-
-            let txt_col = if is_today {
-                INVERSE_TEXT
-            } else if in_month {
-                TEXT_PRIMARY
-            } else {
-                TEXT_SECONDARY.with_alpha(0.4)
-            };
-            let day_str = date.day().to_string();
-            let text_x = if has_ev { cx - 2.0 } else { cx };
-            surf.draw_text(
-                factories,
-                &day_str,
-                text_x,
-                cy,
-                col_w,
-                row_h,
-                FontKind::Ui,
-                10.5,
-                is_today || is_selected,
-                txt_col,
-                HAlign::Center,
-                VAlign::Center,
-                true,
-                false,
-                false,
-                false,
-            );
-
-            if has_ev {
-                let dot_col = if is_today { INVERSE_TEXT } else { app.accent };
-                surf.fill_ellipse(pill_x + pill_w - 5.0, cy + row_h * 0.5, 1.6, 1.6, dot_col);
-            }
-
-            if interactive {
-                hits.push(
-                    RectF {
-                        x: cx,
-                        y: cy,
-                        w: col_w,
-                        h: row_h,
-                    },
-                    target,
-                );
-            }
+        if has_ev {
+            let dot_col = if is_today { SIGNAL_INK } else { SIGNAL_AMBER };
+            ctx.surf
+                .fill_ellipse(dx + pill_w - 8.0, ay + strip_h * 0.5, 2.0, 2.0, dot_col);
+        }
+        if ctx.interactive {
+            ctx.hits.push(pill_rect, target);
         }
     }
 
-    let div_x = cal_x + cal_w + 12.0;
-    surf.fill_rect(div_x, ay + 4.0, 1.0, (ah - 8.0).max(20.0), DIVIDER);
-
-    let rx = div_x + 14.0;
-    let rw = (ax + aw - rx).max(120.0);
-    let sel_label = app.lang.format_weekday_date(app.calendar_selected_date);
-    surf.draw_text(
-        factories,
-        &sel_label,
-        rx + 4.0,
-        ay,
-        rw - 8.0,
-        20.0,
-        FontKind::Ui,
-        12.0,
-        true,
-        TEXT_PRIMARY,
-        HAlign::Left,
-        VAlign::Center,
-        false,
-        false,
-        true,
-        false,
-    );
-
-    let list_y = ay + 24.0;
-    let list_h = (ah - 24.0).max(40.0);
+    // Body below Week Strip: Boarding-Pass Hero Card + Upcoming Queue
+    let body_y = ay + strip_h + 10.0;
+    let body_h = (ah - strip_h - 10.0).max(60.0);
     let rows = app.build_agenda_rows_for_selected();
     if rows.is_empty() {
         let s = app.lang.strings();
@@ -289,239 +160,227 @@ pub(crate) fn draw_agenda_page(
         } else {
             (s.agenda_free, None)
         };
-        let cy = list_y + (list_h - if btn.is_some() { 96.0 } else { 64.0 }) * 0.5;
+        let cy = body_y + (body_h - if btn.is_some() { 96.0 } else { 64.0 }) * 0.5;
         draw_companion_sprite(
-            factories,
-            surf,
+            ctx.factories,
+            ctx.surf,
             &app.idle_companion,
-            rx + (rw - 34.0) / 2.0,
+            ax + (aw - 40.0) / 2.0,
             cy,
-            34.0,
+            40.0,
         );
-        surf.draw_text(
-            factories,
+        ctx.surf.draw_text(
+            ctx.factories,
             text,
-            rx + 8.0,
-            cy + 36.0,
-            (rw - 16.0).max(60.0),
-            32.0,
-            FontKind::Ui,
-            12.0,
-            false,
-            TEXT_SECONDARY,
-            HAlign::Center,
-            VAlign::Top,
-            false,
-            true,
-            false,
-            false,
+            RectF::new(ax + 24.0, cy + 42.0, (aw - 48.0).max(80.0), 24.0),
+            TextStyle::new(FontKind::Ui, 12.5, TEXT_SECONDARY)
+                .align(HAlign::Center, VAlign::Top)
+                .wrap(),
         );
         if let Some(lbl) = btn {
-            let bw = (factories
-                .measure_text(lbl, FontKind::Ui, 12.0, true, false, rw - 24.0, false)
+            let bw = (ctx
+                .factories
+                .measure_text(
+                    lbl,
+                    aw - 48.0,
+                    TextStyle::measure(FontKind::Ui, 12.0).semibold(),
+                )
                 .0
                 + 28.0)
-                .max(90.0);
-            let bx = rx + (rw - bw) / 2.0;
-            let by = cy + 70.0;
+                .max(96.0);
+            let btn_rect = RectF::new(ax + (aw - bw) / 2.0, cy + 70.0, bw, 28.0);
             draw_pill_button(
-                factories,
-                surf,
-                bx,
-                by,
-                bw,
-                26.0,
+                ctx.factories,
+                ctx.surf,
+                btn_rect,
                 None,
                 lbl,
                 true,
-                app.hover == HoverTarget::AgendaEmptyBtn,
-                app.pressed == HoverTarget::AgendaEmptyBtn,
+                (
+                    app.hover == HoverTarget::AgendaEmptyBtn,
+                    app.pressed == HoverTarget::AgendaEmptyBtn,
+                ),
             );
-            if interactive {
-                hits.push(
-                    RectF {
-                        x: bx,
-                        y: by,
-                        w: bw,
-                        h: 26.0,
-                    },
-                    HoverTarget::AgendaEmptyBtn,
-                );
+            if ctx.interactive {
+                ctx.hits.push(btn_rect, HoverTarget::AgendaEmptyBtn);
             }
         }
         return;
     }
 
-    if interactive {
-        hits.scroll_rect = Some(RectF {
-            x: rx,
-            y: list_y,
-            w: rw,
-            h: list_h,
-        });
-    }
-    let total_h: f32 = rows
+    // Pick hero event (first non-header `is_now` or first non-past event, else first event)
+    let event_indices: Vec<usize> = rows
         .iter()
-        .map(|r| if r.is_header { 24.0 } else { 38.0 })
-        .sum();
-    let max_scroll = (total_h - list_h).max(0.0) as f64;
-    app.agenda_scroll = app.agenda_scroll.clamp(0.0, max_scroll);
-    let scroll = app.agenda_scroll as f32;
+        .enumerate()
+        .filter(|(_, r)| !r.is_header)
+        .map(|(i, _)| i)
+        .collect();
+    let hero_idx = event_indices
+        .iter()
+        .copied()
+        .find(|&i| rows[i].is_now)
+        .or_else(|| event_indices.iter().copied().find(|&i| !rows[i].is_past))
+        .or_else(|| event_indices.first().copied());
 
-    let above = scroll > 0.5;
-    let below = scroll < max_scroll as f32 - 0.5;
-    let mask = if (above || below) && list_h > 56.0 {
-        surf.create_linear_mask(
-            rx,
-            list_y,
-            rx,
-            list_y + list_h,
-            &[
-                (0.0, if above { 0.0 } else { 1.0 }),
-                (28.0 / list_h, 1.0),
-                (1.0 - 28.0 / list_h, 1.0),
-                (1.0, if below { 0.0 } else { 1.0 }),
-            ],
-        )
-    } else {
-        None
+    let Some(h_idx) = hero_idx else {
+        return;
     };
-    surf.push_clip(rx, list_y, rw, list_h);
-    if mask.is_some() {
-        surf.push_layer(rx, list_y, rw, list_h, 1.0, None, mask.as_ref());
+    let hero = &rows[h_idx];
+    let queue_indices: Vec<usize> = event_indices.into_iter().filter(|&i| i != h_idx).collect();
+
+    let hero_w = if queue_indices.is_empty() {
+        aw
+    } else {
+        (aw * 0.56).max(320.0)
+    };
+    let hero_rect = RectF::new(ax, body_y, hero_w, body_h);
+    ctx.surf.fill_rounded_rect(hero_rect, 18.0, SURFACE_STEP);
+    ctx.surf
+        .draw_rounded_rect(hero_rect, 18.0, HAIRLINE, 1.0, None);
+
+    let mut join_w = 0.0_f32;
+    if hero.meeting_url.is_some() && !hero.is_past {
+        let lbl = app.lang.strings().agenda_join;
+        let bw = (ctx
+            .factories
+            .measure_text(
+                lbl,
+                100.0,
+                TextStyle::measure(FontKind::Ui, 12.0).semibold(),
+            )
+            .0
+            + 34.0)
+            .max(72.0);
+        let bh = 30.0;
+        let join_rect = RectF::new(
+            ax + hero_w - 16.0 - bw,
+            body_y + (body_h - bh) * 0.5,
+            bw,
+            bh,
+        );
+        draw_pill_button(
+            ctx.factories,
+            ctx.surf,
+            join_rect,
+            Some("lucide:video"),
+            lbl,
+            true,
+            (
+                app.hover == HoverTarget::AgendaJoin(h_idx),
+                app.pressed == HoverTarget::AgendaJoin(h_idx),
+            ),
+        );
+        if ctx.interactive {
+            ctx.hits.push(join_rect, HoverTarget::AgendaJoin(h_idx));
+        }
+        join_w = bw + 12.0;
     }
-    let mut ry = list_y - scroll;
-    for (i, row) in rows.iter().enumerate() {
-        let rh = if row.is_header { 24.0 } else { 38.0 };
-        if ry + rh >= list_y && ry <= list_y + list_h {
-            if row.is_header {
-                surf.draw_text(
-                    factories,
-                    &row.title,
-                    rx + 4.0,
-                    ry + 8.0,
-                    rw - 8.0,
-                    16.0,
-                    FontKind::Ui,
-                    11.0,
+
+    let h_tx = ax + 18.0;
+    let h_tw = (hero_w - 36.0 - join_w).max(80.0);
+    let h_cy = body_y + (body_h - 64.0) * 0.5;
+    ctx.surf.draw_svg_icon(
+        ctx.factories,
+        "lucide:clock",
+        (h_tx, h_cy + 2.0),
+        12.0,
+        SIGNAL_AMBER,
+        1.6,
+    );
+    ctx.surf.draw_text(
+        ctx.factories,
+        &hero.time,
+        RectF::new(h_tx + 18.0, h_cy, (h_tw - 18.0).max(40.0), 16.0),
+        TextStyle::new(FontKind::Num, 12.0, SIGNAL_AMBER)
+            .semibold()
+            .align(HAlign::Left, VAlign::Center)
+            .tabular()
+            .ellipsis(),
+    );
+    ctx.surf.draw_text(
+        ctx.factories,
+        &hero.title,
+        RectF::new(h_tx, h_cy + 20.0, h_tw, 24.0),
+        TextStyle::new(FontKind::Display, 16.5, TEXT_PRIMARY)
+            .semibold()
+            .align(HAlign::Left, VAlign::Center)
+            .ellipsis(),
+    );
+    ctx.surf.draw_text(
+        ctx.factories,
+        &hero.detail,
+        RectF::new(h_tx, h_cy + 46.0, h_tw, 18.0),
+        TextStyle::new(FontKind::Ui, 12.0, TEXT_SECONDARY)
+            .align(HAlign::Left, VAlign::Center)
+            .ellipsis(),
+    );
+
+    if !queue_indices.is_empty() {
+        let qx = ax + hero_w + 16.0;
+        let qw = (ax + aw - qx).max(120.0);
+        if ctx.interactive {
+            ctx.hits.scroll_rect = Some(RectF::new(qx, body_y, qw, body_h));
+        }
+        let row_h = 36.0_f32;
+        let total_h = (queue_indices.len() as f32) * row_h;
+        let max_scroll = (total_h - body_h).max(0.0) as f64;
+        app.agenda_scroll = app.agenda_scroll.clamp(0.0, max_scroll);
+        let scroll = app.agenda_scroll as f32;
+
+        ctx.surf.push_clip(qx, body_y, qw, body_h);
+        for (pos, &idx) in queue_indices.iter().enumerate() {
+            let row = &rows[idx];
+            let ry = body_y - scroll + (pos as f32) * row_h;
+            if ry + row_h < body_y || ry > body_y + body_h {
+                continue;
+            }
+            if pos > 0 {
+                ctx.surf.fill_rect(qx, ry, qw, 1.0, HAIRLINE);
+            }
+            let mut q_join_w = 0.0_f32;
+            if row.meeting_url.is_some() && !row.is_past {
+                let lbl = app.lang.strings().agenda_join;
+                let bw = 54.0_f32;
+                let join_rect = RectF::new(qx + qw - bw, ry + 6.0, bw, 24.0);
+                draw_pill_button(
+                    ctx.factories,
+                    ctx.surf,
+                    join_rect,
+                    None,
+                    lbl,
                     false,
-                    TEXT_SECONDARY,
-                    HAlign::Left,
-                    VAlign::Top,
-                    false,
-                    false,
-                    true,
-                    false,
+                    (
+                        app.hover == HoverTarget::AgendaJoin(idx),
+                        app.pressed == HoverTarget::AgendaJoin(idx),
+                    ),
                 );
-            } else {
-                if row.is_now {
-                    surf.fill_rounded_rect(rx, ry, rw, 38.0, 10.0, 10.0, SUBTLE_FILL);
+                if ctx.interactive {
+                    ctx.hits.push(join_rect, HoverTarget::AgendaJoin(idx));
                 }
-                surf.draw_text(
-                    factories,
-                    &row.time,
-                    rx + 6.0,
-                    ry,
-                    42.0,
-                    38.0,
-                    FontKind::Ui,
-                    11.5,
-                    false,
-                    if row.is_now {
-                        TEXT_PRIMARY
-                    } else {
-                        TEXT_SECONDARY
-                    },
-                    HAlign::Left,
-                    VAlign::Center,
-                    true,
-                    false,
-                    false,
-                    false,
-                );
-                let mut join_w = 0.0;
-                if row.meeting_url.is_some() && !row.is_past {
-                    let lbl = app.lang.strings().agenda_join;
-                    let bw = factories
-                        .measure_text(lbl, FontKind::Ui, 11.5, row.is_now, false, 90.0, false)
-                        .0
-                        + 34.0;
-                    let bh = 26.0;
-                    let bx = rx + rw - 4.0 - bw;
-                    let by = ry + (38.0 - bh) / 2.0;
-                    draw_pill_button(
-                        factories,
-                        surf,
-                        bx,
-                        by,
-                        bw,
-                        bh,
-                        Some("\u{E714}"),
-                        lbl,
-                        row.is_now,
-                        app.hover == HoverTarget::AgendaJoin(i),
-                        app.pressed == HoverTarget::AgendaJoin(i),
-                    );
-                    if interactive {
-                        hits.push(
-                            RectF {
-                                x: bx,
-                                y: by,
-                                w: bw,
-                                h: bh,
-                            },
-                            HoverTarget::AgendaJoin(i),
-                        );
-                    }
-                    join_w = bw + 8.0;
-                }
-                let tw = (rw - 50.0 - join_w - 6.0).max(20.0);
-                surf.draw_text(
-                    factories,
-                    &row.title,
-                    rx + 50.0,
-                    ry + 4.0,
-                    tw,
-                    18.0,
+                q_join_w = bw + 8.0;
+            }
+            let time_w = 44.0_f32;
+            ctx.surf.draw_text(
+                ctx.factories,
+                &row.title,
+                RectF::new(qx, ry, (qw - time_w - q_join_w - 8.0).max(40.0), row_h),
+                TextStyle::new(
                     FontKind::Ui,
                     12.5,
-                    true,
-                    if row.is_past {
-                        TEXT_SECONDARY
-                    } else {
-                        TEXT_PRIMARY
-                    },
-                    HAlign::Left,
-                    VAlign::Top,
-                    false,
-                    false,
-                    true,
-                    false,
-                );
-                surf.draw_text(
-                    factories,
-                    &row.detail,
-                    rx + 50.0,
-                    ry + 20.0,
-                    tw,
-                    15.0,
-                    FontKind::Ui,
-                    11.0,
-                    false,
-                    TEXT_SECONDARY,
-                    HAlign::Left,
-                    VAlign::Top,
-                    false,
-                    false,
-                    true,
-                    false,
-                );
-            }
+                    if row.is_past { TEXT_HINT } else { TEXT_PRIMARY },
+                )
+                .align(HAlign::Left, VAlign::Center)
+                .ellipsis(),
+            );
+            ctx.surf.draw_text(
+                ctx.factories,
+                &row.time,
+                RectF::new(qx + qw - q_join_w - time_w, ry, time_w, row_h),
+                TextStyle::new(FontKind::Num, 11.5, TEXT_HINT)
+                    .align(HAlign::Right, VAlign::Center)
+                    .tabular(),
+            );
         }
-        ry += rh;
+        ctx.surf.pop_clip();
     }
-    if mask.is_some() {
-        surf.pop_layer();
-    }
-    surf.pop_clip();
 }

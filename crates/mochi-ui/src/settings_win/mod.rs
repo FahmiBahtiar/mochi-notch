@@ -1,5 +1,6 @@
 mod actions;
 mod async_ops;
+mod header;
 mod render;
 mod sections;
 mod widgets;
@@ -17,14 +18,15 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    GWLP_USERDATA, GetClientRect, GetSystemMetrics, GetWindowLongPtrW, HICON, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, LoadCursorW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_PAINT, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+    BringWindowToTop, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetSystemMetrics,
+    GetWindowLongPtrW, HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IsIconic, IsWindow, LoadCursorW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETICON, WM_SIZE, WNDCLASSEXW,
+    WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
 };
 use windows_core::PCWSTR;
 
@@ -37,8 +39,7 @@ use mochi_winrt::updates::launch_silent_installer;
 use crate::d2d::{D2dFactories, D2dSurface};
 use crate::render::RectF;
 use crate::state::NotchApp;
-use crate::theme::MOCHI_ICO;
-use crate::window::load_ico_from_bytes;
+use crate::window::load_app_icon;
 
 use actions::{SettingAction, handle_setting_action};
 use async_ops::{
@@ -50,7 +51,8 @@ use render::draw_settings;
 const WM_GOOGLE_DONE: u32 = WM_APP + 10;
 const WM_SETTINGS_ASYNC: u32 = WM_APP + 11;
 
-type GoogleOAuthResult = Result<(serde_json::Value, Vec<&'static str>, bool), String>;
+type GoogleOAuthResult =
+    Result<(serde_json::Value, Vec<&'static str>, bool), mochi_winrt::error::GoogleError>;
 
 #[derive(Debug, Clone, Default)]
 struct CachedGoogleStatus {
@@ -67,6 +69,7 @@ struct CachedAgentStatus {
     claude: AgentStatus,
     cursor: AgentStatus,
     codex: AgentStatus,
+    antigravity: AgentStatus,
     on_path: bool,
 }
 
@@ -79,6 +82,7 @@ impl CachedAgentStatus {
             claude: setup.status("claude"),
             cursor: setup.status("cursor"),
             codex: setup.status("codex"),
+            antigravity: setup.status("antigravity"),
             on_path: AgentSetup::has_cli() && UserPath::contains(&cli_dir),
         }
     }
@@ -120,6 +124,8 @@ struct SettingsState {
     hwnd: HWND,
     scroll_y: f32,
     max_scroll: f32,
+    view_top: f32,
+    view_bottom: f32,
     show_welcome: bool,
     active_section: usize,
     section_ys: Vec<f32>,
@@ -155,6 +161,40 @@ unsafe fn clone_settings_rc(ptr: *const RefCell<SettingsState>) -> Rc<RefCell<Se
     }
 }
 
+fn bring_settings_to_front(hwnd: HWND) {
+    // SAFETY: `hwnd` is a valid Settings window handle owned by this UI thread.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
 pub fn open_settings_window(
     app: Rc<RefCell<NotchApp>>,
     factories: Rc<D2dFactories>,
@@ -162,12 +202,12 @@ pub fn open_settings_window(
     on_changed: Rc<dyn Fn()>,
 ) {
     if let Some(existing) = SETTINGS_HWND.with(|c| *c.borrow()) {
-        // SAFETY: Restoring and focusing existing settings window.
-        unsafe {
-            let _ = ShowWindow(existing, SW_RESTORE);
-            let _ = SetForegroundWindow(existing);
+        // SAFETY: Checking whether cached HWND is still a live window.
+        if unsafe { IsWindow(Some(existing)) }.as_bool() {
+            bring_settings_to_front(existing);
+            return;
         }
-        return;
+        SETTINGS_HWND.with(|c| *c.borrow_mut() = None);
     }
 
     let class_name = to_wide("MochiSettingsWindow");
@@ -202,8 +242,8 @@ pub fn open_settings_window(
     };
     // SAFETY: Querying primary screen dimensions for centering.
     let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    let w = ((780.0 * init_scale).round() as i32).min((sw - 40).max(400));
-    let h = ((760.0 * init_scale).round() as i32).min((sh - 40).max(400));
+    let w = ((940.0 * init_scale).round() as i32).min((sw - 40).max(400));
+    let h = ((780.0 * init_scale).round() as i32).min((sh - 40).max(400));
     let x = (sw - w) / 2;
     let y = (sh - h) / 2;
 
@@ -211,8 +251,8 @@ pub fn open_settings_window(
         Ok(s) => s,
         Err(_) => return,
     };
-    let icon_big = load_ico_from_bytes(MOCHI_ICO, 32);
-    let icon_small = load_ico_from_bytes(MOCHI_ICO, 16);
+    let icon_big = load_app_icon(32);
+    let icon_small = load_app_icon(16);
     let (async_tx, async_rx) = mpsc::sync_channel(64);
     let cached_agents = CachedAgentStatus::load();
     let cached_autostart = Autostart::is_enabled();
@@ -223,6 +263,8 @@ pub fn open_settings_window(
         hwnd: HWND::default(),
         scroll_y: 0.0,
         max_scroll: 0.0,
+        view_top: 56.0,
+        view_bottom: 780.0,
         show_welcome,
         active_section: 0,
         section_ys: Vec::new(),
@@ -305,9 +347,8 @@ pub fn open_settings_window(
                 Some(LPARAM(icon_small.0 as isize)),
             );
         }
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
     }
+    bring_settings_to_front(hwnd);
 }
 
 // SAFETY: Standard Win32 window procedure for SettingsWindow.
@@ -411,6 +452,11 @@ unsafe extern "system" fn settings_wnd_proc(
             let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
             if let Ok(mut st) = state_rc.try_borrow_mut() {
                 st.scroll_y = (st.scroll_y - delta * 48.0).clamp(0.0, st.max_scroll);
+                st.active_section = st
+                    .section_ys
+                    .iter()
+                    .rposition(|&sy| st.scroll_y + 24.0 >= sy)
+                    .unwrap_or(0);
             }
             // SAFETY: Requesting repaint.
             unsafe {
@@ -550,7 +596,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             let ok = app
                                 .google_auth
                                 .lock()
-                                .map_err(|_| "lock".to_string())
+                                .map_err(|_| mochi_winrt::error::GoogleError::LockPoisoned)
                                 .and_then(|mut g| g.finish_oauth(doc, &wanted, lang));
                             match ok {
                                 Ok(all_granted) => {
@@ -575,12 +621,12 @@ unsafe extern "system" fn settings_wnd_proc(
                                     notify_cb = Some(Rc::clone(&st.on_changed));
                                 }
                                 Err(e) => {
-                                    st.google_status = Some((e, true));
+                                    st.google_status = Some((e.to_string(), true));
                                 }
                             }
                         }
                         Err(e) => {
-                            st.google_status = Some((e, true));
+                            st.google_status = Some((e.to_string(), true));
                         }
                     }
                 }
@@ -620,10 +666,10 @@ unsafe extern "system" fn settings_wnd_proc(
                                                 close_settings = true;
                                                 notify_host = true;
                                             }
-                                            Err(e) => app.update_error = Some(e),
+                                            Err(e) => app.update_error = Some(e.to_string()),
                                         }
                                     }
-                                    Err(e) => app.update_error = Some(e),
+                                    Err(e) => app.update_error = Some(e.to_string()),
                                 }
                             }
                         }
@@ -663,7 +709,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                             Some(chrono::Local::now().naive_local());
                                         app.calendar_error = None;
                                     }
-                                    Err(e) => app.calendar_error = Some(e),
+                                    Err(e) => app.calendar_error = Some(e.to_string()),
                                 }
                                 app.dirty = true;
                                 notify_host = true;
@@ -676,7 +722,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     Ok((lists, lid, remote)) => {
                                         app.apply_remote_tasks_snapshot(lists, lid, &remote);
                                     }
-                                    Err(e) => app.tasks_error = Some(e),
+                                    Err(e) => app.tasks_error = Some(e.to_string()),
                                 }
                                 app.dirty = true;
                                 notify_host = true;
@@ -732,6 +778,7 @@ unsafe extern "system" fn settings_wnd_proc(
             mochi_winrt::native::trim_working_set();
             LRESULT(0)
         }
+        // SAFETY: Forwarding unhandled window messages to the default Win32 window procedure.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }

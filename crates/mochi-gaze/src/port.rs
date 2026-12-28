@@ -79,7 +79,11 @@ impl EyeGazeController {
     }
 
     pub fn advance_idle(&mut self, dt_seconds: f64, cursor_screen_px: Option<(f64, f64)>) -> bool {
-        let dt = dt_seconds.clamp(0.0, 1.0);
+        let dt = if dt_seconds.is_finite() {
+            dt_seconds.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if let Some((mx, my)) = cursor_screen_px {
             if !self.has_mouse_sample {
                 self.last_mouse_x = mx;
@@ -128,7 +132,11 @@ impl EyeGazeController {
         cursor_local_offset_dip: Option<(f64, f64)>,
         sprite_y_in_window_dip: f64,
     ) {
-        let dt = dt_seconds.clamp(0.001, 0.1);
+        let dt = if dt_seconds.is_finite() {
+            dt_seconds.clamp(0.001, 0.1)
+        } else {
+            0.016
+        };
 
         if reduced_motion {
             self.norm_x = 0.0;
@@ -141,7 +149,8 @@ impl EyeGazeController {
         }
 
         if sleeping {
-            self.sleep_breath_phase += dt * 1.6;
+            self.sleep_breath_phase =
+                (self.sleep_breath_phase + dt * 1.6).rem_euclid(std::f64::consts::TAU);
             self.target_x = 0.0;
             self.target_y = 0.20;
             let lerp_sleep = 1.0 - (-5.0 * dt).exp();
@@ -346,27 +355,31 @@ pub struct RoboVisorEyes {
     pub opacity: f64,
 }
 
-#[expect(clippy::too_many_arguments, reason = "visor eye layout parameters")]
-pub fn compute_robo_visor_eyes(
-    mut width: f64,
-    mut height: f64,
-    mut eye_shift_x: f64,
-    mut eye_shift_y: f64,
-    mut eye_scale_x: f64,
-    mut eye_scale_y: f64,
-    dim: bool,
-    is_sleeping: bool,
-) -> RoboVisorEyes {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisorEyeInput {
+    pub width: f64,
+    pub height: f64,
+    pub eye_shift_x: f64,
+    pub eye_shift_y: f64,
+    pub eye_scale_x: f64,
+    pub eye_scale_y: f64,
+    pub dim: bool,
+    pub is_sleeping: bool,
+}
+
+pub fn compute_robo_visor_eyes(input: VisorEyeInput) -> RoboVisorEyes {
+    let mut width = input.width;
+    let mut height = input.height;
     if width.is_nan() || width.is_infinite() || width <= 0.0 {
         width = 120.0;
     }
     if height.is_nan() || height.is_infinite() || height <= 0.0 {
         height = 30.0;
     }
-    eye_shift_x = clean_num(eye_shift_x, 0.0);
-    eye_shift_y = clean_num(eye_shift_y, 0.0);
-    eye_scale_x = clean_num(eye_scale_x, 1.0);
-    eye_scale_y = clean_num(eye_scale_y, 1.0);
+    let eye_shift_x = clean_num(input.eye_shift_x, 0.0);
+    let eye_shift_y = clean_num(input.eye_shift_y, 0.0);
+    let eye_scale_x = clean_num(input.eye_scale_x, 1.0);
+    let eye_scale_y = clean_num(input.eye_scale_y, 1.0);
 
     let center_x = width / 2.0;
     let center_y = height / 2.0;
@@ -414,7 +427,11 @@ pub fn compute_robo_visor_eyes(
             halo_out: halo_out_y,
             halo_in: halo_in_y,
         },
-        opacity: if dim || is_sleeping { 0.55 } else { 1.0 },
+        opacity: if input.dim || input.is_sleeping {
+            0.55
+        } else {
+            1.0
+        },
     }
 }
 
@@ -440,7 +457,16 @@ mod tests {
 
     #[test]
     fn visor_eyes_dim_when_sleeping() {
-        let eyes = compute_robo_visor_eyes(120.0, 30.0, 0.0, 0.0, 1.0, 1.0, false, true);
+        let eyes = compute_robo_visor_eyes(VisorEyeInput {
+            width: 120.0,
+            height: 30.0,
+            eye_shift_x: 0.0,
+            eye_shift_y: 0.0,
+            eye_scale_x: 1.0,
+            eye_scale_y: 1.0,
+            dim: false,
+            is_sleeping: true,
+        });
         assert_eq!(eyes.opacity, 0.55);
         assert!(eyes.left.x < eyes.right.x);
     }

@@ -47,6 +47,7 @@ pub enum FocusNotice {
     PausedAsleep { minutes_left: i64 },
 }
 
+#[derive(Debug)]
 pub struct FocusController {
     pub phase: FocusPhase,
     pub state: FocusState,
@@ -104,10 +105,14 @@ impl FocusController {
     }
 
     pub fn remaining(&self) -> Duration {
+        let now = self.simulated_now.unwrap_or_else(Instant::now);
+        self.remaining_at(now)
+    }
+
+    fn remaining_at(&self, now: Instant) -> Duration {
         if !self.is_running() {
             return self.paused_remaining;
         }
-        let now = self.simulated_now.unwrap_or_else(Instant::now);
         self.ends_at.saturating_duration_since(now)
     }
 
@@ -211,18 +216,22 @@ impl FocusController {
                     Some(FocusNotice::PausedAsleep { minutes_left: mins }),
                 );
             } else if self.phase != FocusPhase::Focus && now >= self.ends_at {
-                return self.advance(settings, false);
+                return self.advance_at(now, settings, false);
             }
         }
-        if self.remaining().is_zero() {
-            return self.advance(settings, true);
+        if self.remaining_at(now).is_zero() {
+            return self.advance_at(now, settings, true);
         }
         (None, None)
     }
 
     fn run(&mut self) {
-        self.run_from = self.paused_remaining;
         let now = self.simulated_now.unwrap_or_else(Instant::now);
+        self.run_at(now);
+    }
+
+    fn run_at(&mut self, now: Instant) {
+        self.run_from = self.paused_remaining;
         self.last_tick = now;
         self.ends_at = now + self.paused_remaining;
         self.state = FocusState::Running;
@@ -244,6 +253,16 @@ impl FocusController {
         settings: &SettingsData,
         notify: bool,
     ) -> (Option<Duration>, Option<FocusNotice>) {
+        let now = self.simulated_now.unwrap_or_else(Instant::now);
+        self.advance_at(now, settings, notify)
+    }
+
+    fn advance_at(
+        &mut self,
+        now: Instant,
+        settings: &SettingsData,
+        notify: bool,
+    ) -> (Option<Duration>, Option<FocusNotice>) {
         if self.phase == FocusPhase::Focus {
             let focused = if self.state == FocusState::Running {
                 self.end_run(Duration::ZERO)
@@ -260,7 +279,7 @@ impl FocusController {
             let notice = notify.then(|| FocusNotice::BreakStarted {
                 minutes: self.phase_length(settings).as_secs() / 60,
             });
-            self.run();
+            self.run_at(now);
             (focused, notice)
         } else {
             if self.phase == FocusPhase::LongBreak {
@@ -288,6 +307,16 @@ impl FocusController {
     }
 }
 
+/// Formats a focus duration in minutes into a compact human-readable label.
+///
+/// # Examples
+///
+/// ```
+/// use mochi_focus::port::format_focus_duration;
+///
+/// assert_eq!(format_focus_duration(25), "25 min");
+/// assert_eq!(format_focus_duration(90), "1h 30");
+/// ```
 pub fn format_focus_duration(minutes: i64) -> String {
     let m = minutes.clamp(0, 100_000);
     if m < 60 {

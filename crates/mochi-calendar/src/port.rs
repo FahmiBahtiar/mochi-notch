@@ -12,7 +12,6 @@ use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use url::Url;
 
 const MEETING_HOSTS: &[&str] = &[
     "meet.google.com",
@@ -28,9 +27,10 @@ const MEETING_HOSTS: &[&str] = &[
 
 const SAFE_LINKS_HOST: &str = "safelinks.protection.outlook.com";
 const UNTITLED: &str = "(No title)";
+const MAX_SAFELINK_DEPTH: u8 = 4;
 
-static URL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)https://[^\s"'<>\\]+"#).expect("valid regex"));
+static URL_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?i)https://[^\s"'<>\\]+"#).ok());
 
 #[derive(Debug, Clone)]
 pub struct CalendarEvent {
@@ -57,24 +57,24 @@ struct DotNetDateTime {
 
 impl DotNetDateTime {
     fn format_o(self) -> String {
-        let s = self.naive.format("%Y-%m-%dT%H:%M:%S").to_string();
-        let nanos = self.naive.and_utc().timestamp_subsec_nanos();
-        let ticks_frac = nanos / 100;
-        match self.kind {
-            DtKind::Unspecified => format!("{s}.{ticks_frac:07}"),
-            DtKind::Local => {
-                let offset = Local
-                    .from_local_datetime(&self.naive)
-                    .earliest()
-                    .map(|dt| dt.offset().local_minus_utc())
-                    .unwrap_or(0);
-                let sign = if offset >= 0 { '+' } else { '-' };
-                let abs = offset.abs();
-                let hh = abs / 3600;
-                let mm = (abs % 3600) / 60;
-                format!("{s}.{ticks_frac:07}{sign}{hh:02}:{mm:02}")
-            }
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(33);
+        let _ = write!(out, "{}", self.naive.format("%Y-%m-%dT%H:%M:%S"));
+        let ticks_frac = self.naive.and_utc().timestamp_subsec_nanos() / 100;
+        let _ = write!(out, ".{ticks_frac:07}");
+        if self.kind == DtKind::Local {
+            let offset = Local
+                .from_local_datetime(&self.naive)
+                .earliest()
+                .map(|dt| dt.offset().local_minus_utc())
+                .unwrap_or(0);
+            let sign = if offset >= 0 { '+' } else { '-' };
+            let abs = offset.abs();
+            let hh = abs / 3600;
+            let mm = (abs % 3600) / 60;
+            let _ = write!(out, "{sign}{hh:02}:{mm:02}");
         }
+        out
     }
 }
 
@@ -112,27 +112,109 @@ fn declined_by_self(item: &Value) -> bool {
     })
 }
 
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host.eq_ignore_ascii_case(domain)
+        || host
+            .len()
+            .checked_sub(domain.len() + 1)
+            .is_some_and(|dot_idx| {
+                host.as_bytes()[dot_idx] == b'.' && host[dot_idx + 1..].eq_ignore_ascii_case(domain)
+            })
+}
+
+fn host_is_subdomain(host: &str, domain: &str) -> bool {
+    host.len()
+        .checked_sub(domain.len() + 1)
+        .is_some_and(|dot_idx| {
+            host.as_bytes()[dot_idx] == b'.' && host[dot_idx + 1..].eq_ignore_ascii_case(domain)
+        })
+}
+
+fn parse_https_host_and_query(raw: &str) -> Option<(&str, Option<&str>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return None;
+    }
+    let rest = trimmed.get(8..).filter(|_| {
+        trimmed
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    })?;
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() || authority.contains('\\') {
+        return None;
+    }
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let remainder = &after_open[close + 1..];
+        if let Some(p) = remainder.strip_prefix(':') {
+            p.parse::<u16>().ok()?;
+        } else if !remainder.is_empty() {
+            return None;
+        }
+        &host_port[..close + 2]
+    } else {
+        match host_port.split_once(':') {
+            Some((h, p)) => {
+                p.parse::<u16>().ok()?;
+                h
+            }
+            None => host_port,
+        }
+    };
+    if host.is_empty()
+        || (!host.starts_with('[')
+            && !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+    {
+        return None;
+    }
+    let tail = &rest[auth_end..];
+    let no_frag = tail.split_once('#').map_or(tail, |(before, _)| before);
+    let query = no_frag.split_once('?').map(|(_, q)| q);
+    Some((host, query))
+}
+
+fn find_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            return Some(if v.as_bytes().contains(&b'+') {
+                percent_decode_str(&v.replace('+', " "))
+                    .decode_utf8_lossy()
+                    .into_owned()
+            } else {
+                percent_decode_str(v).decode_utf8_lossy().into_owned()
+            });
+        }
+    }
+    None
+}
+
 fn safe_url(candidate: Option<&str>, any_host: bool) -> Option<String> {
-    let candidate = candidate?;
-    let uri = Url::parse(candidate).ok()?;
-    if uri.scheme() != "https" {
+    safe_url_depth(candidate, any_host, MAX_SAFELINK_DEPTH)
+}
+
+fn safe_url_depth(candidate: Option<&str>, any_host: bool, depth: u8) -> Option<String> {
+    let candidate = candidate?.trim();
+    let (host, query) = parse_https_host_and_query(candidate)?;
+    if depth > 0
+        && host_is_subdomain(host, SAFE_LINKS_HOST)
+        && let Some(q) = query
+        && let Some(wrapped) = find_query_param(q, "url")
+    {
+        return safe_url_depth(Some(wrapped.as_str()), any_host, depth - 1);
+    }
+    if !any_host && !MEETING_HOSTS.iter().any(|h| host_matches_domain(host, h)) {
         return None;
     }
-    let host = uri.host_str()?;
-    let host_lower = host.to_ascii_lowercase();
-    if host_lower.ends_with(&format!(".{SAFE_LINKS_HOST}"))
-        && let Some((_, wrapped)) = uri.query_pairs().find(|(k, _)| k == "url")
-    {
-        return safe_url(Some(wrapped.as_ref()), any_host);
-    }
-    if !any_host
-        && !MEETING_HOSTS
-            .iter()
-            .any(|h| host_lower == *h || host_lower.ends_with(&format!(".{h}")))
-    {
-        return None;
-    }
-    Some(uri.as_str().to_string())
+    Some(candidate.to_string())
 }
 
 fn find_meeting_url_val(item: &Value) -> Option<String> {
@@ -154,11 +236,12 @@ fn find_meeting_url_val(item: &Value) -> Option<String> {
         return Some(hangout);
     }
 
+    let url_re = URL_RE.as_ref()?;
     for field in ["location", "description"] {
         let Some(text) = json_str(item, field) else {
             continue;
         };
-        for m in URL_RE.find_iter(text) {
+        for m in url_re.find_iter(text) {
             let trimmed = m.as_str().trim_end_matches(['.', ',', ')', ';']);
             if let Some(url) = safe_url(Some(trimmed), false) {
                 return Some(url);
@@ -236,6 +319,18 @@ pub fn parse_calendar_event(item: &Value) -> Option<CalendarEvent> {
     })
 }
 
+/// Computes the RFC 7636 S256 PKCE code challenge for a verifier string.
+///
+/// # Examples
+///
+/// ```
+/// use mochi_calendar::port::pkce_challenge;
+///
+/// assert_eq!(
+///     pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+///     "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+/// );
+/// ```
 pub fn pkce_challenge(verifier: &str) -> String {
     // .NET Encoding.ASCII.GetBytes maps each UTF-16 code unit > 0x7F to b'?' (0x3F).
     let ascii_bytes: Vec<u8> = verifier
@@ -264,9 +359,13 @@ pub fn parse_o_auth_redirect(target: &str) -> Option<HashMap<String, String>> {
                 None => (pair, ""),
             };
             let decode = |s: &str| {
-                percent_decode_str(&s.replace('+', " "))
-                    .decode_utf8_lossy()
-                    .into_owned()
+                if s.as_bytes().contains(&b'+') {
+                    percent_decode_str(&s.replace('+', " "))
+                        .decode_utf8_lossy()
+                        .into_owned()
+                } else {
+                    percent_decode_str(s).decode_utf8_lossy().into_owned()
+                }
             };
             map.insert(decode(raw_k), decode(raw_v));
         }
@@ -281,16 +380,14 @@ pub fn has_o_auth_scopes(granted: &str, required: &[&str]) -> bool {
 
 pub fn email_from_id_token(id_token: Option<&str>) -> Option<String> {
     let token = id_token?;
-    let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() != 3 {
+    let mut parts = token.split('.');
+    let _hdr = parts.next()?;
+    let payload = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
         return None;
     }
-    let b64 = parts[1].replace('-', "+").replace('_', "/");
-    let pad = (4 - (b64.len() % 4)) % 4;
-    let padded = format!("{b64}{}", "=".repeat(pad));
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(padded)
-        .ok()?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
     let doc = serde_json::from_slice::<Value>(&bytes).ok()?;
     doc.get("email").and_then(Value::as_str).map(str::to_string)
 }
@@ -298,6 +395,7 @@ pub fn email_from_id_token(id_token: Option<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn pkce_matches_rfc7636() {
@@ -305,5 +403,84 @@ mod tests {
             pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
+    }
+
+    #[test]
+    fn parses_calendar_events_and_filters_cancelled_or_declined() {
+        let cancelled = json!({
+            "status": "cancelled",
+            "start": { "dateTime": "2026-11-24T10:00:00Z" },
+            "end": { "dateTime": "2026-11-24T11:00:00Z" }
+        });
+        assert!(parse_calendar_event(&cancelled).is_none());
+
+        let declined = json!({
+            "summary": "Sync",
+            "attendees": [{ "self": true, "responseStatus": "declined" }],
+            "start": { "dateTime": "2026-11-24T10:00:00Z" },
+            "end": { "dateTime": "2026-11-24T11:00:00Z" }
+        });
+        assert!(parse_calendar_event(&declined).is_none());
+
+        let all_day = json!({
+            "id": "ev-all-day",
+            "start": { "date": "2026-11-24" },
+            "end": { "date": "2026-11-25" }
+        });
+        let parsed_all_day = parse_calendar_event(&all_day).expect("all-day event");
+        assert_eq!(parsed_all_day.title, UNTITLED);
+        assert!(parsed_all_day.all_day);
+        assert_eq!(
+            parsed_all_day.start,
+            NaiveDate::from_ymd_opt(2026, 11, 24)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+        );
+
+        let with_safelink = json!({
+            "iCalUID": "uid-1",
+            "summary": "  Design Review  ",
+            "location": "https://eur01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fmeet.google.com%2Fabc-defg-hij&data=1",
+            "start": { "dateTime": "2026-11-24T10:00:00+07:00" },
+            "end": { "dateTime": "2026-11-24T11:00:00+07:00" }
+        });
+        let ev = parse_calendar_event(&with_safelink).expect("safelink event");
+        assert_eq!(ev.title, "Design Review");
+        assert_eq!(
+            ev.meeting_url.as_deref(),
+            Some("https://meet.google.com/abc-defg-hij")
+        );
+
+        let untrusted_link = json!({
+            "id": "ev-untrusted",
+            "summary": "Coffee",
+            "description": "http://meet.google.com/insecure https://evil.example.com/phish",
+            "start": { "dateTime": "2026-11-24T10:00:00+07:00" },
+            "end": { "dateTime": "2026-11-24T11:00:00+07:00" }
+        });
+        let ev_untrusted = parse_calendar_event(&untrusted_link).expect("untrusted link event");
+        assert!(ev_untrusted.meeting_url.is_none());
+    }
+
+    #[test]
+    fn parses_oauth_redirect_scopes_and_id_token_email() {
+        assert!(parse_o_auth_redirect("/other?code=1").is_none());
+        let params = parse_o_auth_redirect("/?code=abc%20123&state=s+1&empty").expect("root query");
+        assert_eq!(params.get("code").map(String::as_str), Some("abc 123"));
+        assert_eq!(params.get("state").map(String::as_str), Some("s 1"));
+        assert_eq!(params.get("empty").map(String::as_str), Some(""));
+
+        assert!(has_o_auth_scopes("openid email cal", &["email", "cal"]));
+        assert!(!has_o_auth_scopes("openid email", &["email", "cal"]));
+
+        let payload = URL_SAFE_NO_PAD.encode(br#"{"email":"pilot@mochi.dev"}"#);
+        let jwt = format!("hdr.{payload}.sig");
+        assert_eq!(
+            email_from_id_token(Some(&jwt)).as_deref(),
+            Some("pilot@mochi.dev")
+        );
+        assert!(email_from_id_token(Some("not-a-jwt")).is_none());
+        assert!(email_from_id_token(None).is_none());
     }
 }

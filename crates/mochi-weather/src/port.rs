@@ -56,9 +56,9 @@ pub struct ParsedWeatherReport {
 }
 
 pub fn parse_dt(s: &str) -> Option<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M")
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
-        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M"))
+        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f"))
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
         .or_else(|_| NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_time(NaiveTime::MIN)))
         .ok()
@@ -162,7 +162,7 @@ pub fn parse_weather_places(json_str: &str) -> Vec<WeatherPlace> {
     let Some(results) = root.get("results").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let mut places = Vec::new();
+    let mut places = Vec::with_capacity(results.len());
     for r in results {
         let (Some(lat), Some(lon), Some(name)) = (
             try_number(r, "latitude"),
@@ -171,17 +171,23 @@ pub fn parse_weather_places(json_str: &str) -> Vec<WeatherPlace> {
         ) else {
             continue;
         };
-        let parts: Vec<&str> = [
-            r.get("admin1").and_then(Value::as_str),
-            r.get("country").and_then(Value::as_str),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.is_empty())
-        .collect();
+        let admin1 = r
+            .get("admin1")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let country = r
+            .get("country")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let detail = match (admin1, country) {
+            (Some(a), Some(c)) => format!("{a}, {c}"),
+            (Some(a), None) => a.to_string(),
+            (None, Some(c)) => c.to_string(),
+            (None, None) => String::new(),
+        };
         places.push(WeatherPlace {
             name: name.to_string(),
-            detail: parts.join(", "),
+            detail,
             latitude: lat,
             longitude: lon,
         });
@@ -189,6 +195,15 @@ pub fn parse_weather_places(json_str: &str) -> Vec<WeatherPlace> {
     places
 }
 
+/// Rounds a geographic coordinate to two decimal places for coarse privacy-preserving queries.
+///
+/// # Examples
+///
+/// ```
+/// use mochi_weather::port::coarse_coordinate;
+///
+/// assert_eq!(coarse_coordinate(-6.2088), -6.21);
+/// ```
 pub fn coarse_coordinate(coordinate: f64) -> f64 {
     if coordinate.is_nan() || coordinate.is_infinite() || coordinate.abs() > 1e15 {
         return coordinate;
@@ -203,9 +218,17 @@ mod tests {
     #[test]
     fn parses_open_meteo_report_and_rounds_coordinates() {
         assert_eq!(coarse_coordinate(-6.2088), -6.21);
+        assert!(coarse_coordinate(f64::NAN).is_nan());
         assert_eq!(weather_icon_name(0, false), "ClearNight");
 
-        let raw = r#"{"current":{"temperature_2m":29.4,"weather_code":2,"is_day":1},"daily":{"temperature_2m_max":[32.0],"temperature_2m_min":[25.0]}}"#;
+        let raw = r#"{
+            "current":{"temperature_2m":29.4,"weather_code":2,"is_day":1},
+            "daily":{"temperature_2m_max":[32.0],"temperature_2m_min":[25.0]},
+            "hourly":{
+                "time":["2026-11-24T11:00","2026-11-24T13:00"],
+                "precipitation_probability":[20,75]
+            }
+        }"#;
         let root: Value = serde_json::from_str(raw).unwrap();
         let now = NaiveDate::from_ymd_opt(2026, 11, 24)
             .unwrap()
@@ -214,5 +237,30 @@ mod tests {
         let rep = parse_weather_report(&root, now).unwrap();
         assert_eq!(rep.temperature_text, "29°");
         assert_eq!(rep.icon, "PartlyCloudy");
+        assert_eq!(rep.rain_chance, 75);
+        assert_eq!(
+            rep.rain_at,
+            Some(
+                NaiveDate::from_ymd_opt(2026, 11, 24)
+                    .unwrap()
+                    .and_hms_opt(13, 0, 0)
+                    .unwrap()
+            )
+        );
+        assert!(parse_weather_report(&serde_json::json!({}), now).is_none());
+    }
+
+    #[test]
+    fn parses_weather_places_and_handles_invalid_json() {
+        let json = r#"{"results":[
+            {"name":"Jakarta","admin1":"Jakarta","country":"Indonesia","latitude":-6.2,"longitude":106.8},
+            {"name":"MissingCoords"}
+        ]}"#;
+        let places = parse_weather_places(json);
+        assert_eq!(places.len(), 1);
+        assert_eq!(places[0].name, "Jakarta");
+        assert_eq!(places[0].detail, "Jakarta, Indonesia");
+        assert!(parse_weather_places("{bad").is_empty());
+        assert!(parse_weather_places("{}").is_empty());
     }
 }

@@ -8,7 +8,7 @@ publish.workspace = true
 description = "Astronomical prayer time calculation, Hijri calendar, and countdown logic for Mochi"
 
 [dependencies]
-chrono = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [lints]
 workspace = true

@@ -15,12 +15,20 @@ pub enum PrayerMethod {
 
 impl PrayerMethod {
     pub fn from_str_lossy(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "mwl" => Self::Mwl,
-            "isna" => Self::Isna,
-            "ummalqura" | "umm al-qura" | "makkah" => Self::UmmAlQura,
-            "egyptian" | "egypt" => Self::Egyptian,
-            _ => Self::Kemenag,
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("mwl") {
+            Self::Mwl
+        } else if t.eq_ignore_ascii_case("isna") {
+            Self::Isna
+        } else if t.eq_ignore_ascii_case("ummalqura")
+            || t.eq_ignore_ascii_case("umm al-qura")
+            || t.eq_ignore_ascii_case("makkah")
+        {
+            Self::UmmAlQura
+        } else if t.eq_ignore_ascii_case("egyptian") || t.eq_ignore_ascii_case("egypt") {
+            Self::Egyptian
+        } else {
+            Self::Kemenag
         }
     }
 
@@ -89,7 +97,7 @@ impl PrayerKind {
 #[derive(Debug, Clone)]
 pub struct PrayerEntry {
     pub kind: PrayerKind,
-    pub name: String,
+    pub name: &'static str,
     pub time: NaiveDateTime,
 }
 
@@ -255,7 +263,7 @@ pub fn build_prayer_schedule_with_tz(
     ];
     let prayers: [PrayerEntry; 5] = std::array::from_fn(|i| PrayerEntry {
         kind: kinds[i],
-        name: kinds[i].key().to_string(),
+        name: kinds[i].key(),
         time: times[i],
     });
 

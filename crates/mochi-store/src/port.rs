@@ -51,7 +51,7 @@ pub struct SettingsData {
     pub hover_delay_ms: i32,
     #[serde(default)]
     pub calm_motion: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub use_artwork_accent: bool,
     #[serde(default)]
     pub monitor: Option<String>,
@@ -147,6 +147,8 @@ pub struct SettingsData {
     pub companion_sleep_minutes: i32,
     #[serde(default = "default_true")]
     pub away_summary_enabled: bool,
+    #[serde(default = "default_1000")]
+    pub sysinfo_poll_ms: i32,
 }
 
 impl Default for SettingsData {
@@ -157,7 +159,7 @@ impl Default for SettingsData {
             hide_from_capture: true,
             hover_delay_ms: 140,
             calm_motion: false,
-            use_artwork_accent: true,
+            use_artwork_accent: false,
             monitor: None,
             hotkey_enabled: true,
             jump_hotkey_enabled: false,
@@ -205,6 +207,7 @@ impl Default for SettingsData {
             companion_idle_minutes: 2,
             companion_sleep_minutes: 10,
             away_summary_enabled: true,
+            sysinfo_poll_ms: 1000,
         }
     }
 }
@@ -383,6 +386,9 @@ fn default_140() -> i32 {
 fn default_250() -> i32 {
     250
 }
+fn default_1000() -> i32 {
+    1000
+}
 fn default_2000() -> i32 {
     2000
 }
@@ -399,11 +405,11 @@ fn normalize_store_data(data: &mut StoreData) {
     }
 
     let s = &mut data.settings;
-    s.language = match s.language.as_deref() {
-        Some("en") => Some("en".to_string()),
-        Some("id") | Some("id-ID") => Some("id".to_string()),
-        _ => None,
-    };
+    match s.language.as_deref() {
+        Some("en") | Some("id") => {}
+        Some("id-ID") => s.language = Some("id".to_string()),
+        _ => s.language = None,
+    }
     s.hover_delay_ms = s.hover_delay_ms.clamp(0, 1000);
     s.calendar_reminder_minutes = s.calendar_reminder_minutes.clamp(0, 30);
     s.focus_minutes = s.focus_minutes.clamp(5, 120);
@@ -414,6 +420,7 @@ fn normalize_store_data(data: &mut StoreData) {
     s.companion_idle_minutes = s.companion_idle_minutes.clamp(1, 30);
     s.companion_sleep_minutes = s.companion_sleep_minutes.clamp(2, 120);
     s.pray_pre_alert_minutes = s.pray_pre_alert_minutes.clamp(0, 60);
+    s.sysinfo_poll_ms = s.sysinfo_poll_ms.clamp(500, 5000);
 
     let w = &mut data.water;
     w.goal_ml = w.goal_ml.clamp(500, 5000);
@@ -446,5 +453,81 @@ mod tests {
         assert_eq!(data.tasks[0].text, "");
         assert_eq!(data.clipboard.len(), 1);
         assert_eq!(data.clipboard[0].text, "hi");
+    }
+
+    #[test]
+    fn normalizes_schema_version_and_regional_language_tags() {
+        // Arrange & Act
+        let data =
+            parse_and_normalize_store(r#"{"SchemaVersion":0,"Settings":{"Language":"id-ID"}}"#)
+                .unwrap();
+
+        // Assert
+        assert_eq!(data.schema_version, 1);
+        assert_eq!(data.settings.language.as_deref(), Some("id"));
+    }
+
+    #[test]
+    fn clamps_every_numeric_setting_to_its_documented_bounds() {
+        // Arrange: every numeric knob pushed past both ends across two payloads.
+        let high = parse_and_normalize_store(
+            r#"{"Settings":{"FocusMinutes":9999,"ShortBreakMinutes":999,"LongBreakMinutes":999,"SessionsPerCycle":99,"FocusGoalMinutes":99999,"CompanionIdleMinutes":99,"CompanionSleepMinutes":9999,"PrayPreAlertMinutes":999,"SysinfoPollMs":99999,"CalendarReminderMinutes":99},"Water":{"GoalMl":99999,"CupMl":99999,"ReminderMinutes":99999}}"#,
+        )
+        .unwrap();
+        let low = parse_and_normalize_store(
+            r#"{"Settings":{"FocusMinutes":0,"ShortBreakMinutes":0,"LongBreakMinutes":0,"SessionsPerCycle":0,"FocusGoalMinutes":0,"CompanionIdleMinutes":0,"CompanionSleepMinutes":0,"PrayPreAlertMinutes":-5,"SysinfoPollMs":1},"Water":{"GoalMl":0,"CupMl":0,"ReminderMinutes":0}}"#,
+        )
+        .unwrap();
+
+        // Assert (upper bounds)
+        assert_eq!(high.settings.focus_minutes, 120);
+        assert_eq!(high.settings.short_break_minutes, 30);
+        assert_eq!(high.settings.long_break_minutes, 60);
+        assert_eq!(high.settings.sessions_per_cycle, 8);
+        assert_eq!(high.settings.focus_goal_minutes, 600);
+        assert_eq!(high.settings.companion_idle_minutes, 30);
+        assert_eq!(high.settings.companion_sleep_minutes, 120);
+        assert_eq!(high.settings.pray_pre_alert_minutes, 60);
+        assert_eq!(high.settings.sysinfo_poll_ms, 5000);
+        assert_eq!(high.settings.calendar_reminder_minutes, 30);
+        assert_eq!(high.water.goal_ml, 5000);
+        assert_eq!(high.water.cup_ml, 1000);
+        assert_eq!(high.water.reminder_minutes, 240);
+
+        // Assert (lower bounds)
+        assert_eq!(low.settings.focus_minutes, 5);
+        assert_eq!(low.settings.short_break_minutes, 1);
+        assert_eq!(low.settings.long_break_minutes, 5);
+        assert_eq!(low.settings.sessions_per_cycle, 2);
+        assert_eq!(low.settings.focus_goal_minutes, 15);
+        assert_eq!(low.settings.companion_idle_minutes, 1);
+        assert_eq!(low.settings.companion_sleep_minutes, 2);
+        assert_eq!(low.settings.pray_pre_alert_minutes, 0);
+        assert_eq!(low.settings.sysinfo_poll_ms, 500);
+        assert_eq!(low.water.goal_ml, 500);
+        assert_eq!(low.water.cup_ml, 50);
+        assert_eq!(low.water.reminder_minutes, 15);
+    }
+
+    #[test]
+    fn drops_empty_entries_from_shelf_task_deletes_and_clipboard() {
+        // Arrange & Act
+        let data = parse_and_normalize_store(
+            r#"{"Shelf":["C:\\a.txt","  ",""],"TaskDeletes":["t1","","t2"],"Clipboard":[{"Text":"  ","At":"2026-11-24T10:00:00"},{"Text":"keep","At":"2026-11-24T10:00:00"}]}"#,
+        )
+        .unwrap();
+
+        // Assert
+        assert_eq!(data.shelf.len(), 1);
+        assert_eq!(data.task_deletes, vec!["t1".to_string(), "t2".to_string()]);
+        assert_eq!(data.clipboard.len(), 1);
+        assert_eq!(data.clipboard[0].text, "keep");
+    }
+
+    #[test]
+    fn invalid_json_is_an_error_not_a_panic() {
+        // Arrange & Act & Assert
+        assert!(parse_and_normalize_store("{not json").is_err());
+        assert!(parse_and_normalize_store("").is_err());
     }
 }
