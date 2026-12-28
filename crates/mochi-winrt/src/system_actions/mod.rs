@@ -1,27 +1,26 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
 
 use mochi_system::actions::{QuickActionsSnapshot, ToggleState, clamp_brightness};
 use windows::Devices::Radios::RadioKind;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetSuspendState,
     SetThreadExecutionState,
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
-use windows::Win32::System::Wmi::IWbemServices;
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, SC_MONITORPOWER, SendNotifyMessageW, WM_SYSCOMMAND,
 };
+
+use crate::raii::ComGuard;
 
 mod brightness;
 mod power;
 mod radio;
 mod theme;
 
-use brightness::{connect_wmi_root, read_brightness, set_brightness_value};
+use brightness::BrightnessController;
 use power::{cycle_active_power_plan, read_power_plan};
 use radio::{probe_radios, probe_wifi_connection, set_radio_state};
 use theme::{read_dark_mode, set_dark_mode};
@@ -43,6 +42,7 @@ enum ActionWorkerCmd {
     LockScreen,
     DisplayOff,
     Sleep,
+    Shutdown,
 }
 
 pub struct SystemActionService {
@@ -58,21 +58,15 @@ impl SystemActionService {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<ActionWorkerCmd>(64);
         let snapshot = Arc::new(Mutex::new(QuickActionsSnapshot::default()));
         let snap_bg = Arc::clone(&snapshot);
-        let tx_init = cmd_tx.clone();
 
         std::thread::Builder::new()
             .name("mochi-actions".to_string())
             .stack_size(512 * 1024)
             .spawn(move || {
-                // SAFETY: Initializes COM MTA on this dedicated action worker thread.
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                let _com = ComGuard::mta();
                 run_action_loop(stop, cmd_rx, snap_bg, on_event);
             })
             .ok();
-
-        let _ = tx_init.try_send(ActionWorkerCmd::Refresh);
 
         Self { cmd_tx, snapshot }
     }
@@ -124,6 +118,12 @@ impl SystemActionService {
     }
 }
 
+impl Drop for SystemActionService {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.try_send(ActionWorkerCmd::Shutdown);
+    }
+}
+
 fn run_action_loop(
     stop: Arc<AtomicBool>,
     cmd_rx: mpsc::Receiver<ActionWorkerCmd>,
@@ -131,13 +131,10 @@ fn run_action_loop(
     on_event: Arc<dyn Fn(SystemActionEvent) + Send + Sync>,
 ) {
     let mut keep_awake = false;
-    let mut wmi_svc = connect_wmi_root();
+    let mut brightness = BrightnessController::new();
     let mut state = QuickActionsSnapshot::default();
 
-    while !stop.load(Ordering::Relaxed) {
-        let Ok(first) = cmd_rx.recv_timeout(Duration::from_secs(2)) else {
-            continue;
-        };
+    'outer: while let Ok(first) = cmd_rx.recv() {
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -146,11 +143,13 @@ fn run_action_loop(
         let mut pending_brightness: Option<u8> = None;
         let mut cmds = Vec::with_capacity(4);
         match first {
+            ActionWorkerCmd::Shutdown => break,
             ActionWorkerCmd::SetBrightness(v) => pending_brightness = Some(v),
             other => cmds.push(other),
         }
         while let Ok(next) = cmd_rx.try_recv() {
             match next {
+                ActionWorkerCmd::Shutdown => break 'outer,
                 ActionWorkerCmd::SetBrightness(v) => pending_brightness = Some(v),
                 other => cmds.push(other),
             }
@@ -161,17 +160,12 @@ fn run_action_loop(
 
         for cmd in cmds {
             match cmd {
+                ActionWorkerCmd::Shutdown => break 'outer,
                 ActionWorkerCmd::Refresh => {
-                    if wmi_svc.is_none() {
-                        wmi_svc = connect_wmi_root();
-                    }
-                    probe_all(&mut state, keep_awake, wmi_svc.as_ref());
+                    probe_all(&mut state, keep_awake, &mut brightness);
                 }
                 ActionWorkerCmd::SetBrightness(level) => {
-                    if wmi_svc.is_none() {
-                        wmi_svc = connect_wmi_root();
-                    }
-                    if set_brightness_value(level, wmi_svc.as_ref()) {
+                    if brightness.set(level) {
                         state.brightness = Some(level);
                     }
                 }
@@ -261,7 +255,11 @@ fn emit_snapshot(
     on_event(SystemActionEvent::Snapshot(state.clone()));
 }
 
-fn probe_all(state: &mut QuickActionsSnapshot, keep_awake: bool, wmi_svc: Option<&IWbemServices>) {
+fn probe_all(
+    state: &mut QuickActionsSnapshot,
+    keep_awake: bool,
+    brightness: &mut BrightnessController,
+) {
     state.keep_awake = keep_awake;
     state.dark_mode = read_dark_mode();
     let (plan, supported) = read_power_plan();
@@ -269,7 +267,7 @@ fn probe_all(state: &mut QuickActionsSnapshot, keep_awake: bool, wmi_svc: Option
     state.power_plan_supported = supported;
     probe_radios(state);
     probe_wifi_connection(state);
-    let (bright, src) = read_brightness(wmi_svc);
+    let (bright, src) = brightness.probe_and_read();
     state.brightness = bright;
     state.brightness_source = src;
 }

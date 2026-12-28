@@ -84,7 +84,7 @@ pub(super) fn draw_prayer_horizon(
         let (px_i, py_i) = eval_arc(t);
         let is_next = i == sched.next_idx;
         let is_past = !is_next && (all_passed_today || entry.time <= now);
-        let muted = app.is_prayer_muted(&entry.name);
+        let muted = app.is_prayer_muted(entry.name);
 
         if is_next {
             ctx.surf.fill_ellipse(px_i, py_i, 5.0, 5.0, GROUND);

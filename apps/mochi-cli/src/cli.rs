@@ -1,28 +1,29 @@
 use std::ffi::OsString;
 
-use clap::{Arg, Command, value_parser};
-
 /// The command `units::dispatch` gets when argv names no subcommand.
 pub const ROOT: &str = "mochi-cli";
 
-fn rest() -> Arg {
-    Arg::new("args")
-        .num_args(0..)
-        .trailing_var_arg(true)
-        .allow_hyphen_values(true)
-        .value_parser(value_parser!(OsString))
-}
-
-/// Routes argv to a subcommand.
-pub fn command() -> Command {
-    Command::new(ROOT)
-        .disable_help_flag(true)
-        .disable_version_flag(true)
-        .disable_help_subcommand(true)
-        .args_conflicts_with_subcommands(true)
-        .arg(rest())
-        .subcommand(Command::new("activity").disable_help_flag(true).arg(rest()))
-        .subcommand(Command::new("help").disable_help_flag(true).arg(rest()))
-        .subcommand(Command::new("hook").disable_help_flag(true).arg(rest()))
-        .subcommand(Command::new("skill").disable_help_flag(true).arg(rest()))
+/// Lightweight zero-dependency argv router replacing full `clap` for 4 subcommands.
+pub fn parse_argv(argv: &[OsString]) -> (&'static str, Vec<String>) {
+    let Some(first) = argv.get(1) else {
+        return (ROOT, Vec::new());
+    };
+    let sub = match first.to_str() {
+        Some("activity") => "activity",
+        Some("help") => "help",
+        Some("hook") => "hook",
+        Some("skill") => "skill",
+        _ => {
+            let rest = argv[1..]
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+            return (ROOT, rest);
+        }
+    };
+    let rest = argv[2..]
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    (sub, rest)
 }

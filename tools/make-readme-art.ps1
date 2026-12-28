@@ -1,8 +1,9 @@
 # Generates production README visual assets in docs/assets/ by compositing real
 # Direct2D showcase renders from Mochi.exe onto high-DPI showcase frames.
-# Usage: ./tools/make-readme-art.ps1 [-ShotsDir target\showcase-tmp] [-PerformanceOnly]
+# Usage: ./tools/make-readme-art.ps1 [-ShotsDir target\showcase-v1] [-GenerateShots] [-PerformanceOnly]
 param(
-    [string]$ShotsDir = "target\showcase-tmp",
+    [string]$ShotsDir = "target\showcase-v1",
+    [switch]$GenerateShots,
     [switch]$PerformanceOnly
 )
 $ErrorActionPreference = "Stop"
@@ -14,6 +15,95 @@ $outDir = Join-Path $root "docs\assets"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $dot = [char]0x00B7
 $emdash = [char]0x2014
+
+function Ensure-ShowcaseInputs([string]$dir) {
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $jsonPath = Join-Path $dir "showcase.json"
+    $showcaseJson = @'
+{
+  "Track": {
+    "Title": "Midnight Horizon",
+    "Artist": "Mochi Synthwave",
+    "Seconds": 214,
+    "Position": 82
+  },
+  "Lrc": "[01:14.00]Neon lights across the glass\n[01:18.00]Floating softly at the top\n[01:21.00]Every frame locked to the beat\n[01:25.00]Quiet focus never stops\n[01:29.00]Drifting through the midnight sky",
+  "Events": [
+    {
+      "Title": "Design Review",
+      "In": 12,
+      "Minutes": 30,
+      "MeetingUrl": "https://meet.google.com/abc-defg-hij"
+    },
+    {
+      "Title": "Release Sync",
+      "In": 95,
+      "Minutes": 45,
+      "MeetingUrl": null
+    }
+  ],
+  "Activity": {
+    "Title": "cargo build --release",
+    "Text": "Compiling mochi-ui v1.0.0",
+    "Progress": 0.72
+  },
+  "Hud": {
+    "Text": "Volume",
+    "Value": "68%",
+    "Level": 0.68
+  }
+}
+'@
+    [System.IO.File]::WriteAllText($jsonPath, $showcaseJson, [System.Text.UTF8Encoding]::new($false))
+
+    # Crisp 256x256 indigo-violet synthwave vinyl cover art
+    $coverPath = Join-Path $dir "cover.png"
+    $cbmp = New-Object System.Drawing.Bitmap(256, 256, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $cg = [System.Drawing.Graphics]::FromImage($cbmp)
+    $cg.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+    $crect = [System.Drawing.Rectangle]::new(0, 0, 256, 256)
+    $cgrad = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
+        $crect,
+        [System.Drawing.Color]::FromArgb(255, 59, 130, 246),
+        [System.Drawing.Color]::FromArgb(255, 124, 58, 237),
+        45.0
+    )
+    $cg.FillRectangle($cgrad, $crect)
+    $cgrad.Dispose()
+    $ringFill = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(46, 255, 255, 255))
+    $ringPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(200, 235, 242, 255), 5.0)
+    $cg.FillEllipse($ringFill, 48, 48, 160, 160)
+    $cg.DrawEllipse($ringPen, 48, 48, 160, 160)
+    $dotFill = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 248, 250, 252))
+    $cg.FillEllipse($dotFill, 114, 114, 28, 28)
+    $dotFill.Dispose(); $ringPen.Dispose(); $ringFill.Dispose()
+    $cbmp.Save($coverPath, [System.Drawing.Imaging.ImageFormat]::Png)
+    $cg.Dispose(); $cbmp.Dispose()
+}
+
+if (-not $PerformanceOnly -and ($GenerateShots -or -not (Test-Path (Join-Path $shots "open-system.png")) -or -not (Test-Path (Join-Path $shots "closed-antigravity.png")))) {
+    Ensure-ShowcaseInputs $shots
+    $mochiExe = @(
+        (Join-Path $root "target\release\Mochi.exe"),
+        (Join-Path $root "target\debug\Mochi.exe")
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $mochiExe) { throw "Build Mochi.exe first (cargo build --release --workspace)" }
+    $isoData = Join-Path $env:TEMP ("mochi-showcase-data-" + $PID)
+    New-Item -ItemType Directory -Force -Path $isoData | Out-Null
+    $prevData = $env:MOCHI_DATA_DIR
+    try {
+        $env:MOCHI_DATA_DIR = $isoData
+        $proc = Start-Process -FilePath $mochiExe -ArgumentList "--bench", "showcase", "--shots", $shots -Wait -PassThru
+        if ($proc.ExitCode -ne 0) { throw "Mochi.exe --bench showcase failed with exit code $($proc.ExitCode)" }
+        $donePath = Join-Path $shots "done.txt"
+        if (-not (Test-Path $donePath) -or (Get-Content $donePath -Raw).Trim() -ne "ok") {
+            throw "Showcase render failed: $(if (Test-Path $donePath) { Get-Content $donePath -Raw } else { 'missing done.txt' })"
+        }
+    } finally {
+        if ($null -eq $prevData) { Remove-Item Env:MOCHI_DATA_DIR -ErrorAction SilentlyContinue } else { $env:MOCHI_DATA_DIR = $prevData }
+        Remove-Item -Recurse -Force $isoData -ErrorAction SilentlyContinue
+    }
+}
 
 function New-RR([float]$x, [float]$y, [float]$w, [float]$h, [float]$r) {
     $p = New-Object System.Drawing.Drawing2D.GraphicsPath
@@ -193,11 +283,11 @@ $subB.Dispose(); $whiteB.Dispose(); $subFont.Dispose(); $titleFont.Dispose()
 
 # Tech Pills Row
 $pills = @(
+    @("v1.0.0", [System.Drawing.Color]::FromArgb(255, 245, 158, 11)),
     @("Rust 2024", [System.Drawing.Color]::FromArgb(255, 251, 146, 60)),
-    @("Direct2D $dot 100 Hz", [System.Drawing.Color]::FromArgb(255, 138, 180, 255)),
-    @("WinRT + CoreAudio", [System.Drawing.Color]::FromArgb(255, 56, 189, 248)),
-    @("10 Interactive Tabs", [System.Drawing.Color]::FromArgb(255, 52, 211, 153)),
-    @("MIT Open Source", [System.Drawing.Color]::FromArgb(255, 167, 139, 250))
+    @("Direct3D 11 $dot 100 Hz", [System.Drawing.Color]::FromArgb(255, 138, 180, 255)),
+    @("12 Interactive Tabs", [System.Drawing.Color]::FromArgb(255, 52, 211, 153)),
+    @("5 AI Coding Agents", [System.Drawing.Color]::FromArgb(255, 49, 134, 255))
 )
 $pillFont = New-Object System.Drawing.Font("Segoe UI", 10.5, [System.Drawing.FontStyle]::Bold)
 $totalPillW = 0.0
@@ -237,9 +327,9 @@ $null = Draw-ShotAnchored $g "open-copilot.png" 800.0 ($fy + 12.0) 1380.0 320.0
 
 # 3 Feature Highlight Cards inside bottom of desktop frame
 $cards = @(
-    @("100 Hz Spring Physics", "DWM-vsync locked Direct2D rendering with 0% idle CPU", [System.Drawing.Color]::FromArgb(255, 138, 180, 255)),
-    @("AI Agent Live Bubbles", "Real-time hooks for Copilot, Claude Code, Cursor & Codex", [System.Drawing.Color]::FromArgb(255, 110, 158, 255)),
-    @("Local-First & Encrypted", "DPAPI token storage, capture exclusion & zero telemetry", [System.Drawing.Color]::FromArgb(255, 52, 211, 153))
+    @("Hardware GPU $dot 100 Hz", "Direct3D 11 + DirectComposition (1.23 ms avg, 0% idle CPU)", [System.Drawing.Color]::FromArgb(255, 138, 180, 255)),
+    @("5 AI Coding Agents", "Copilot, Claude Code, Cursor, Codex & Google Antigravity", [System.Drawing.Color]::FromArgb(255, 49, 134, 255)),
+    @("Local-First & Hardened", "DPAPI encryption, zero-panic lints & SHA-256 auto-updates", [System.Drawing.Color]::FromArgb(255, 52, 211, 153))
 )
 $cw = 436.0; $ch = 104.0; $cgap = 24.0; $cx0 = $fx + ($fw - (3 * $cw + 2 * $cgap)) * 0.5; $cy0 = $fy + 382.0
 $cTitleF = New-Object System.Drawing.Font("Segoe UI", 13.5, [System.Drawing.FontStyle]::Bold)
@@ -288,7 +378,7 @@ $compactCards = @(
     @{ Title = "Live Media & Equalizer"; Desc = "SMTC album art, synced lyrics & 100 Hz waveform"; Shots = @("closed-media.png"); WallA = [System.Drawing.Color]::FromArgb(255, 22, 24, 56); WallB = [System.Drawing.Color]::FromArgb(255, 42, 26, 74) },
     @{ Title = "Focus & Meeting Bubble"; Desc = "Pomodoro progress ring & upcoming calendar alerts"; Shots = @("closed-focus.png"); WallA = [System.Drawing.Color]::FromArgb(255, 16, 30, 48); WallB = [System.Drawing.Color]::FromArgb(255, 22, 44, 68) },
     @{ Title = "System HUD Overlays"; Desc = "Volume, brightness, power, Caps Lock & privacy dots"; Shots = @("closed-volume.png"); WallA = [System.Drawing.Color]::FromArgb(255, 20, 28, 44); WallB = [System.Drawing.Color]::FromArgb(255, 32, 38, 62) },
-    @{ Title = "AI Agent Live Status"; Desc = "Claude Code, Copilot, Cursor & Codex activity bubbles"; Shots = @("closed-agent-alert.png"); WallA = [System.Drawing.Color]::FromArgb(255, 28, 22, 44); WallB = [System.Drawing.Color]::FromArgb(255, 48, 28, 52) },
+    @{ Title = "AI Agent Live Status"; Desc = "Copilot, Claude, Cursor, Codex & Antigravity bubbles"; Shots = @("closed-antigravity.png"); WallA = [System.Drawing.Color]::FromArgb(255, 22, 26, 52); WallB = [System.Drawing.Color]::FromArgb(255, 34, 42, 76) },
     @{ Title = "While You Were Away"; Desc = "Smart summary of missed events & alerts on return"; Shots = @("closed-away.png"); WallA = [System.Drawing.Color]::FromArgb(255, 14, 32, 42); WallB = [System.Drawing.Color]::FromArgb(255, 20, 48, 58) }
 )
 
@@ -318,19 +408,20 @@ $bmp.Save((Join-Path $outDir "showcase-compact.png"), [System.Drawing.Imaging.Im
 $g.Dispose(); $bmp.Dispose()
 
 # ---------------------------------------------------------------------------
-# 3. 10 INTERACTIVE TABS SHOWCASE (1600 x 1480)
+# 3. 12 INTERACTIVE TABS SHOWCASE (1600 x 1750)
 # ---------------------------------------------------------------------------
-$bmp, $g = New-Canvas 1600 1480
-Draw-Backdrop $g 1600 1480
+$bmp, $g = New-Canvas 1600 1750
+Draw-Backdrop $g 1600 1750
 Draw-RadialGlow $g 360 360 520 360 ([System.Drawing.Color]::FromArgb(26, 138, 180, 255))
 Draw-RadialGlow $g 1240 980 520 360 ([System.Drawing.Color]::FromArgb(26, 167, 139, 250))
+Draw-RadialGlow $g 600 1560 560 280 ([System.Drawing.Color]::FromArgb(24, 52, 211, 153))
 
 $hTitleF = New-Object System.Drawing.Font("Segoe UI", 24.0, [System.Drawing.FontStyle]::Bold)
 $hSubF = New-Object System.Drawing.Font("Segoe UI", 12.0, [System.Drawing.FontStyle]::Regular)
 $hTitleB = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 255, 255, 255))
 $hSubB = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(200, 160, 174, 198))
-$g.DrawString("10 Interactive Notch Tabs", $hTitleF, $hTitleB, 48.0, 26.0)
-$g.DrawString("Hover the notch or press Ctrl+Alt+Y to expand into a full media, productivity, and utility command center.", $hSubF, $hSubB, 50.0, 70.0)
+$g.DrawString("12 Interactive Notch Tabs", $hTitleF, $hTitleB, 48.0, 26.0)
+$g.DrawString("Hover the notch or press Ctrl+Alt+Y to expand into a full media, productivity, quick-actions, and telemetry command center.", $hSubF, $hSubB, 50.0, 70.0)
 
 $tabCards = @(
     @{ Num = "01"; Title = "Media & Synced Lyrics"; Desc = "SMTC playback, album-art accent & LRCLIB karaoke scroll"; Shot = "open-media.png"; WallA = [System.Drawing.Color]::FromArgb(255, 22, 24, 56); WallB = [System.Drawing.Color]::FromArgb(255, 44, 28, 78) },
@@ -340,9 +431,11 @@ $tabCards = @(
     @{ Num = "05"; Title = "Prayer Times (Celestial Horizon)"; Desc = "Astronomical times, Hijri date, sunset arc & pre-alerts"; Shot = "open-pray.png"; WallA = [System.Drawing.Color]::FromArgb(255, 14, 32, 34); WallB = [System.Drawing.Color]::FromArgb(255, 24, 46, 44) },
     @{ Num = "06"; Title = "Tasks & Natural Reminders"; Desc = "Natural time parsing ('at 3pm') & Google Tasks sync"; Shot = "open-tasks.png"; WallA = [System.Drawing.Color]::FromArgb(255, 22, 24, 40); WallB = [System.Drawing.Color]::FromArgb(255, 34, 36, 58) },
     @{ Num = "07"; Title = "File Shelf & Magnetic Drop"; Desc = "Drag files onto the notch to stash, preview & drag out"; Shot = "open-shelf-drop.png"; WallA = [System.Drawing.Color]::FromArgb(255, 24, 22, 52); WallB = [System.Drawing.Color]::FromArgb(255, 40, 32, 76) },
-    @{ Num = "08"; Title = "Notification Center"; Desc = "Windows toast listener, unread badge & Mochi alerts"; Shot = "open-notifications.png"; WallA = [System.Drawing.Color]::FromArgb(255, 28, 22, 42); WallB = [System.Drawing.Color]::FromArgb(255, 46, 28, 54) },
-    @{ Num = "09"; Title = "Clipboard History"; Desc = "Text, files & bitmap capture with pinning & live preview"; Shot = "open-clipboard.png"; WallA = [System.Drawing.Color]::FromArgb(255, 18, 28, 46); WallB = [System.Drawing.Color]::FromArgb(255, 28, 42, 68) },
-    @{ Num = "10"; Title = "Weather (Atmospheric Horizon)"; Desc = "Open-Meteo forecast, hourly curve & rain warnings"; Shot = "open-weather.png"; WallA = [System.Drawing.Color]::FromArgb(255, 26, 26, 42); WallB = [System.Drawing.Color]::FromArgb(255, 44, 38, 56) }
+    @{ Num = "08"; Title = "Notification Center"; Desc = "Windows toast listener, unread badge & AI agent alerts"; Shot = "open-notifications.png"; WallA = [System.Drawing.Color]::FromArgb(255, 28, 22, 42); WallB = [System.Drawing.Color]::FromArgb(255, 46, 28, 54) },
+    @{ Num = "09"; Title = "Clipboard History"; Desc = "DPAPI-encrypted text, files & bitmaps with pinning & preview"; Shot = "open-clipboard.png"; WallA = [System.Drawing.Color]::FromArgb(255, 18, 28, 46); WallB = [System.Drawing.Color]::FromArgb(255, 28, 42, 68) },
+    @{ Num = "10"; Title = "Weather (Atmospheric Horizon)"; Desc = "Open-Meteo forecast, hourly curve & rain warnings"; Shot = "open-weather.png"; WallA = [System.Drawing.Color]::FromArgb(255, 26, 26, 42); WallB = [System.Drawing.Color]::FromArgb(255, 44, 38, 56) },
+    @{ Num = "11"; Title = "Quick System Actions"; Desc = "Volume/brightness sliders, audio outputs, Wi-Fi, Bluetooth & power"; Shot = "open-action.png"; WallA = [System.Drawing.Color]::FromArgb(255, 16, 30, 44); WallB = [System.Drawing.Color]::FromArgb(255, 24, 48, 66) },
+    @{ Num = "12"; Title = "System Telemetry Monitor"; Desc = "Live CPU, per-core load, GPU/VRAM, RAM, disk I/O & network"; Shot = "open-system.png"; WallA = [System.Drawing.Color]::FromArgb(255, 14, 30, 38); WallB = [System.Drawing.Color]::FromArgb(255, 20, 48, 56) }
 )
 
 $cw = 740.0; $ch = 252.0; $gx = 24.0; $gy = 18.0
@@ -378,22 +471,22 @@ $bmp.Save((Join-Path $outDir "showcase-tabs.png"), [System.Drawing.Imaging.Image
 $g.Dispose(); $bmp.Dispose()
 
 # ---------------------------------------------------------------------------
-# 4. AI AGENTS & CLI SHOWCASE (1600 x 580)
+# 4. AI AGENTS & CLI SHOWCASE (1600 x 648)
 # ---------------------------------------------------------------------------
-$bmp, $g = New-Canvas 1600 580
-Draw-Backdrop $g 1600 580
-Draw-RadialGlow $g 460 320 520 260 ([System.Drawing.Color]::FromArgb(34, 110, 158, 255))
-Draw-RadialGlow $g 1260 320 420 260 ([System.Drawing.Color]::FromArgb(28, 217, 119, 87))
+$bmp, $g = New-Canvas 1600 648
+Draw-Backdrop $g 1600 648
+Draw-RadialGlow $g 460 350 520 280 ([System.Drawing.Color]::FromArgb(34, 49, 134, 255))
+Draw-RadialGlow $g 1260 350 440 280 ([System.Drawing.Color]::FromArgb(28, 217, 119, 87))
 
 $hTitleF = New-Object System.Drawing.Font("Segoe UI", 24.0, [System.Drawing.FontStyle]::Bold)
 $hSubF = New-Object System.Drawing.Font("Segoe UI", 12.0, [System.Drawing.FontStyle]::Regular)
 $hTitleB = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 255, 255, 255))
 $hSubB = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(200, 160, 174, 198))
 $g.DrawString("AI Coding Agents & CLI Integration", $hTitleF, $hTitleB, 48.0, 26.0)
-$g.DrawString("Monitor long builds, test suites, and AI coding sessions directly beside the notch via local named-pipe IPC.", $hSubF, $hSubB, 50.0, 70.0)
+$g.DrawString("Monitor long builds, test suites, and 5 AI coding agents directly beside the notch via user-scoped named-pipe IPC.", $hSubF, $hSubB, 50.0, 70.0)
 
 # Left Desktop Panel
-$lx = 48.0; $ly = 116.0; $lw = 920.0; $lh = 420.0
+$lx = 48.0; $ly = 116.0; $lw = 920.0; $lh = 488.0
 $lp = New-RR $lx $ly $lw $lh 20.0
 $state = $g.Save()
 $g.SetClip($lp)
@@ -410,16 +503,16 @@ $bezelB = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(
 $g.FillRectangle($bezelB, $lx, $ly, $lw, 12.0)
 $bezelB.Dispose()
 
-$null = Draw-ShotAnchored $g "open-copilot.png" ($lx + $lw * 0.5) ($ly + 10.0) 880.0 210.0
+$null = Draw-ShotAnchored $g "open-copilot.png" ($lx + $lw * 0.5) ($ly + 10.0) 880.0 272.0
 $g.Restore($state)
 $lPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(42, 255, 255, 255), 1.4)
 $g.DrawPath($lPen, $lp)
 $lPen.Dispose(); $lp.Dispose()
 
 # Two mini top-bezel sub-cards inside bottom of left panel
-$subW = 428.0; $subH = 154.0; $subY = $ly + 244.0
+$subW = 428.0; $subH = 154.0; $subY = $ly + 312.0
 $subItems = @(
-    @{ X = $lx + 22.0; Shot = "closed-copilot.png"; Label = "Live Agent Progress Bubble"; WallA = [System.Drawing.Color]::FromArgb(255, 18, 28, 54); WallB = [System.Drawing.Color]::FromArgb(255, 28, 36, 72) },
+    @{ X = $lx + 22.0; Shot = "closed-antigravity.png"; Label = "Antigravity Live Progress Bubble"; WallA = [System.Drawing.Color]::FromArgb(255, 16, 28, 56); WallB = [System.Drawing.Color]::FromArgb(255, 24, 40, 78) },
     @{ X = $lx + 470.0; Shot = "closed-agent-alert.png"; Label = "Completion & Attention Alert"; WallA = [System.Drawing.Color]::FromArgb(255, 32, 22, 46); WallB = [System.Drawing.Color]::FromArgb(255, 52, 28, 54) }
 )
 $subLblF = New-Object System.Drawing.Font("Segoe UI", 10.5, [System.Drawing.FontStyle]::Bold)
@@ -446,7 +539,7 @@ foreach ($si in $subItems) {
 }
 $subLblF.Dispose()
 
-# Right Panel: 4 Agent Cards + CLI Snippet
+# Right Panel: 5 Agent Cards (2x2 + Featured Antigravity) + CLI Snippet
 $rx = 992.0; $ry = 116.0; $rw = 560.0
 $agents = @(
     @("GitHub Copilot", "VS Code hooks + Ask Copilot prompt bar", [System.Drawing.Color]::FromArgb(255, 110, 158, 255)),
@@ -454,29 +547,52 @@ $agents = @(
     @("Cursor", "Prompt, tool, shell & file-edit tracking", [System.Drawing.Color]::FromArgb(255, 226, 232, 240)),
     @("Codex", "Session, permission & interrupt hooks", [System.Drawing.Color]::FromArgb(255, 52, 211, 153))
 )
-$aTitleF = New-Object System.Drawing.Font("Segoe UI", 12.5, [System.Drawing.FontStyle]::Bold)
-$aDescF = New-Object System.Drawing.Font("Segoe UI", 10.0, [System.Drawing.FontStyle]::Regular)
-$aw = 272.0; $ah = 112.0
+$aTitleF = New-Object System.Drawing.Font("Segoe UI", 12.0, [System.Drawing.FontStyle]::Bold)
+$aDescF = New-Object System.Drawing.Font("Segoe UI", 9.8, [System.Drawing.FontStyle]::Regular)
+$aw = 272.0; $ah = 94.0
 for ($i = 0; $i -lt 4; $i++) {
     $col = $i % 2
     $row = [Math]::Floor($i / 2)
     $ax = $rx + $col * ($aw + 16.0)
-    $ay = $ry + $row * ($ah + 14.0)
+    $ay = $ry + $row * ($ah + 12.0)
     $ap = New-RR $ax $ay $aw $ah 14.0
     $af = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 14, 18, 30))
     $apen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(36, 255, 255, 255), 1.2)
     $g.FillPath($af, $ap)
     $g.DrawPath($apen, $ap)
     $dotB = New-Object System.Drawing.SolidBrush($agents[$i][2])
-    $g.FillEllipse($dotB, $ax + 16.0, $ay + 20.0, 10.0, 10.0)
-    $g.DrawString($agents[$i][0], $aTitleF, $hTitleB, [System.Drawing.RectangleF]::new($ax + 34.0, $ay + 13.0, $aw - 48.0, 24.0))
-    $g.DrawString($agents[$i][1], $aDescF, $hSubB, [System.Drawing.RectangleF]::new($ax + 16.0, $ay + 44.0, $aw - 32.0, 54.0))
+    $g.FillEllipse($dotB, $ax + 16.0, $ay + 18.0, 10.0, 10.0)
+    $g.DrawString($agents[$i][0], $aTitleF, $hTitleB, [System.Drawing.RectangleF]::new($ax + 34.0, $ay + 11.0, $aw - 48.0, 24.0))
+    $g.DrawString($agents[$i][1], $aDescF, $hSubB, [System.Drawing.RectangleF]::new($ax + 16.0, $ay + 40.0, $aw - 32.0, 44.0))
     $dotB.Dispose(); $apen.Dispose(); $af.Dispose(); $ap.Dispose()
 }
+
+# Featured 5th Agent Card: Google Antigravity
+$agyY = $ry + 212.0; $agyH = 84.0
+$agyP = New-RR $rx $agyY $rw $agyH 14.0
+$agyF = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 16, 24, 42))
+$agyPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(115, 49, 134, 255), 1.4)
+$g.FillPath($agyF, $agyP)
+$g.DrawPath($agyPen, $agyP)
+$agyDot = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 49, 134, 255))
+$g.FillEllipse($agyDot, $rx + 16.0, $agyY + 19.0, 10.0, 10.0)
+$g.DrawString("Google Antigravity", $aTitleF, $hTitleB, [System.Drawing.RectangleF]::new($rx + 34.0, $agyY + 12.0, 220.0, 24.0))
+$newBadgeF = New-Object System.Drawing.Font("Segoe UI", 8.5, [System.Drawing.FontStyle]::Bold)
+$newBadgeP = New-RR ($rx + $rw - 104.0) ($agyY + 13.0) 88.0 22.0 11.0
+$newBadgeBg = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(48, 49, 134, 255))
+$newBadgeTxt = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 147, 197, 253))
+$sfNew = New-Object System.Drawing.StringFormat
+$sfNew.Alignment = [System.Drawing.StringAlignment]::Center
+$sfNew.LineAlignment = [System.Drawing.StringAlignment]::Center
+$g.FillPath($newBadgeBg, $newBadgeP)
+$g.DrawString("NEW IN v1.0", $newBadgeF, $newBadgeTxt, [System.Drawing.RectangleF]::new($rx + $rw - 104.0, $agyY + 13.0, 88.0, 22.0), $sfNew)
+$g.DrawString("Native protojson hooks, custom vector mark, skill sync & IDE window jump", $aDescF, $hSubB, [System.Drawing.RectangleF]::new($rx + 16.0, $agyY + 42.0, $rw - 32.0, 32.0))
+$sfNew.Dispose(); $newBadgeTxt.Dispose(); $newBadgeBg.Dispose(); $newBadgeP.Dispose(); $newBadgeF.Dispose()
+$agyDot.Dispose(); $agyPen.Dispose(); $agyF.Dispose(); $agyP.Dispose()
 $aDescF.Dispose(); $aTitleF.Dispose()
 
 # CLI Terminal Card
-$ty = $ry + 254.0; $th = 166.0
+$ty = $ry + 310.0; $th = 178.0
 $tp = New-RR $rx $ty $rw $th 14.0
 $tf = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 9, 12, 20))
 $tpen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(48, 138, 180, 255), 1.2)
@@ -487,8 +603,8 @@ $termCodeF = New-Object System.Drawing.Font("Consolas", 10.5, [System.Drawing.Fo
 $termHdrB = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 138, 180, 255))
 $termCodeB = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(240, 226, 232, 240))
 $g.DrawString("mochi-cli $dot Named Pipe IPC (\\.\pipe\Mochi.{SID}.{SessionID})", $termHdrF, $termHdrB, $rx + 16.0, $ty + 14.0)
-$cliText = "mochi-cli hook setup copilot`nmochi-cli skill install`nmochi-cli activity set build --title `"Release`" --progress 72%`nmochi-cli activity done build --title `"Release`" --text `"ready`""
-$g.DrawString($cliText, $termCodeF, $termCodeB, [System.Drawing.RectangleF]::new($rx + 16.0, $ty + 44.0, $rw - 32.0, 110.0))
+$cliText = "mochi-cli hook setup antigravity`nmochi-cli skill install`nmochi-cli activity set build --title `"Release`" --progress 72%`nmochi-cli activity done build --title `"Release`" --text `"v1.0.0`""
+$g.DrawString($cliText, $termCodeF, $termCodeB, [System.Drawing.RectangleF]::new($rx + 16.0, $ty + 46.0, $rw - 32.0, 118.0))
 $termCodeB.Dispose(); $termHdrB.Dispose(); $termCodeF.Dispose(); $termHdrF.Dispose()
 $tpen.Dispose(); $tf.Dispose(); $tp.Dispose()
 
@@ -509,8 +625,8 @@ $hTitleF = New-Object System.Drawing.Font("Segoe UI", 24.0, [System.Drawing.Font
 $hSubF = New-Object System.Drawing.Font("Segoe UI", 12.0, [System.Drawing.FontStyle]::Regular)
 $hTitleB = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 255, 255, 255))
 $hSubB = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(200, 160, 174, 198))
-$g.DrawString("Lightweight Native Performance", $hTitleF, $hTitleB, 48.0, 26.0)
-$g.DrawString("Measured live on Windows (8 logical cores) $emdash zero Electron, zero WebView2, 2.37 MB release binary, 49 loaded DLLs.", $hSubF, $hSubB, 50.0, 70.0)
+$g.DrawString("Lightweight Native Performance (v1.0)", $hTitleF, $hTitleB, 48.0, 26.0)
+$g.DrawString("Measured live on Windows 11 (8 logical cores) $emdash Direct3D 11 + DirectComposition, 2.31 MB release binary, zero Electron/WebView2.", $hSubF, $hSubB, 50.0, 70.0)
 
 # Left Card: Windows Task Manager Style Card
 $lx = 48.0; $ly = 116.0; $lw = 820.0; $lh = 360.0
@@ -581,16 +697,16 @@ foreach ($sign in @(-1, 1)) {
 }
 $eyeB.Dispose(); $innerB.Dispose(); $innerPath.Dispose(); $rimPath.Dispose(); $rimGrad.Dispose()
 $g.DrawString("Mochi", $tmValF, $hTitleB, [System.Drawing.RectangleF]::new($lx + 68.0, $rowY, 200.0, $rowH), $sfLeftC)
-$g.DrawString("0.3%", $tmValF, $hTitleB, [System.Drawing.RectangleF]::new($lx + 280.0, $rowY, 110.0, $rowH), $sfRight)
+$g.DrawString("0.05%", $tmValF, $hTitleB, [System.Drawing.RectangleF]::new($lx + 280.0, $rowY, 110.0, $rowH), $sfRight)
 $g.DrawString("8.7 MB", $tmValF, $hTitleB, [System.Drawing.RectangleF]::new($lx + 400.0, $rowY, 130.0, $rowH), $sfRight)
 $g.DrawString("0 MB/s", $tmValF, $hTitleB, [System.Drawing.RectangleF]::new($lx + 540.0, $rowY, 120.0, $rowH), $sfRight)
 $g.DrawString("0 Mbps", $tmValF, $hTitleB, [System.Drawing.RectangleF]::new($lx + 670.0, $rowY, 126.0, $rowH), $sfRight)
 
 # 3 Mini Telemetry Cards inside Left Card
 $miniStats = @(
-    @("2.37 MB", "Mochi.exe (LTO + Strip)", [System.Drawing.Color]::FromArgb(255, 138, 180, 255)),
-    @("0.3 MB Idle", "Trimmed Working Set", [System.Drawing.Color]::FromArgb(255, 56, 189, 248)),
-    @("49 DLLs", "232 Handles (No GPU Bloat)", [System.Drawing.Color]::FromArgb(255, 52, 211, 153))
+    @("2.31 MB", "Mochi.exe (LTO + Strip)", [System.Drawing.Color]::FromArgb(255, 138, 180, 255)),
+    @("258 KB", "mochi-cli.exe (Zero-Dep)", [System.Drawing.Color]::FromArgb(255, 56, 189, 248)),
+    @("0.00% Idle", "0 Renders When Settled", [System.Drawing.Color]::FromArgb(255, 52, 211, 153))
 )
 $mw = 244.0; $mh = 86.0; $my = $ly + 194.0
 $mValF = New-Object System.Drawing.Font("Segoe UI", 16.0, [System.Drawing.FontStyle]::Bold)
@@ -609,7 +725,7 @@ for ($i = 0; $i -lt 3; $i++) {
 }
 $mLblF.Dispose(); $mValF.Dispose()
 
-$g.DrawString("Windows Task Manager during active 100 Hz transitions (8.68 MB PrivateWS; 0.29 MB when idle-trimmed).", $tmCapF, $tmMutedB, $lx + 22.0, $ly + 312.0)
+$g.DrawString("Active gaze CPU 0.05% (--bench idle); drops to 0.00% (0 renders) when settled via GetMessageW.", $tmCapF, $tmMutedB, $lx + 22.0, $ly + 312.0)
 
 $sfLeftC.Dispose(); $sfRight.Dispose(); $tmDivPen.Dispose(); $tmMutedB.Dispose()
 $tmCapF.Dispose(); $tmValF.Dispose(); $tmColF.Dispose(); $tmHdrF.Dispose()
@@ -628,12 +744,12 @@ $bKpiF = New-Object System.Drawing.Font("Segoe UI", 20.0, [System.Drawing.FontSt
 $bLblF = New-Object System.Drawing.Font("Segoe UI", 10.0, [System.Drawing.FontStyle]::Regular)
 $bBarF = New-Object System.Drawing.Font("Segoe UI", 10.5, [System.Drawing.FontStyle]::Bold)
 $bMutedB = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(185, 176, 188, 210))
-$g.DrawString("Direct2D Frame Budget (3,527 frames $dot 12 cycles)", $bHdrF, $hTitleB, $rx + 22.0, $ry + 18.0)
+$g.DrawString("Direct3D 11 + DComp Budget (3,619 frames $dot 12 cycles)", $bHdrF, $hTitleB, $rx + 22.0, $ry + 18.0)
 
 $kpis = @(
-    @("4.13 ms", "Avg Render Work", [System.Drawing.Color]::FromArgb(255, 52, 211, 153)),
-    @("6.18 ms", "p95 Render Work", [System.Drawing.Color]::FromArgb(255, 138, 180, 255)),
-    @("10.21 ms", "Avg Frame Interval", [System.Drawing.Color]::FromArgb(255, 56, 189, 248))
+    @("1.23 ms", "Avg Render Work", [System.Drawing.Color]::FromArgb(255, 52, 211, 153)),
+    @("2.60 ms", "p95 Render Work", [System.Drawing.Color]::FromArgb(255, 138, 180, 255)),
+    @("9.85 ms", "Avg Frame Interval", [System.Drawing.Color]::FromArgb(255, 56, 189, 248))
 )
 for ($i = 0; $i -lt 3; $i++) {
     $kx = $rx + 22.0 + $i * 208.0
@@ -645,13 +761,13 @@ for ($i = 0; $i -lt 3; $i++) {
 
 # Horizontal Bar Chart vs 10.0 ms (100 Hz) budget
 $bars = @(
-    @("HUD Exit", 3.12, [System.Drawing.Color]::FromArgb(255, 52, 211, 153)),
-    @("HUD Enter", 3.60, [System.Drawing.Color]::FromArgb(255, 52, 211, 153)),
-    @("Collapse", 3.60, [System.Drawing.Color]::FromArgb(255, 56, 189, 248)),
-    @("Tasks Tab", 4.39, [System.Drawing.Color]::FromArgb(255, 138, 180, 255)),
-    @("Agenda Tab", 4.86, [System.Drawing.Color]::FromArgb(255, 138, 180, 255)),
-    @("Media + Lyrics", 4.89, [System.Drawing.Color]::FromArgb(255, 138, 180, 255)),
-    @("Expand", 4.91, [System.Drawing.Color]::FromArgb(255, 167, 139, 250))
+    @("HUD Exit", 0.83, [System.Drawing.Color]::FromArgb(255, 52, 211, 153)),
+    @("HUD Enter", 0.87, [System.Drawing.Color]::FromArgb(255, 52, 211, 153)),
+    @("Collapse", 1.06, [System.Drawing.Color]::FromArgb(255, 56, 189, 248)),
+    @("Agenda Tab", 1.31, [System.Drawing.Color]::FromArgb(255, 138, 180, 255)),
+    @("Expand", 1.38, [System.Drawing.Color]::FromArgb(255, 138, 180, 255)),
+    @("Tasks Tab", 1.56, [System.Drawing.Color]::FromArgb(255, 138, 180, 255)),
+    @("Media + Lyrics", 1.96, [System.Drawing.Color]::FromArgb(255, 167, 139, 250))
 )
 $barX = $rx + 148.0; $barMaxW = 410.0; $maxMs = 11.0
 $trackB = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(22, 255, 255, 255))

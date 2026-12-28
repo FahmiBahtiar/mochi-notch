@@ -2,8 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use serde_json::Value;
-use url::Url;
+use std::borrow::Cow;
+
+use serde::Deserialize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
@@ -16,56 +17,100 @@ pub struct ReleaseInfo {
 
 pub fn is_trusted_release_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-        return false;
-    }
-    let Ok(parsed) = Url::parse(trimmed) else {
-        return false;
-    };
-    if !parsed.scheme().eq_ignore_ascii_case("https")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || b == b'\\')
     {
         return false;
     }
-    let Some(host) = parsed.host_str() else {
+    let Some(rest) = trimmed.get(8..).filter(|_| {
+        trimmed
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    }) else {
         return false;
     };
-    let host_lower = host.to_ascii_lowercase();
-    host_lower == "github.com"
-        || host_lower == "api.github.com"
-        || host_lower.ends_with(".githubusercontent.com")
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port_opt
+        && (p.is_empty() || p.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    host.eq_ignore_ascii_case("github.com")
+        || host.eq_ignore_ascii_case("api.github.com")
+        || host
+            .len()
+            .checked_sub(".githubusercontent.com".len())
+            .is_some_and(|idx| {
+                idx > 0 && host[idx..].eq_ignore_ascii_case(".githubusercontent.com")
+            })
+}
+
+#[derive(Deserialize)]
+struct RawReleaseAsset<'a> {
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    browser_download_url: Option<Cow<'a, str>>,
+    #[serde(default)]
+    size: u64,
+}
+
+#[derive(Deserialize)]
+struct RawRelease<'a> {
+    #[serde(default, borrow)]
+    tag_name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    assets: Vec<RawReleaseAsset<'a>>,
 }
 
 pub fn parse_latest_release(json_str: &str) -> Option<ReleaseInfo> {
-    let doc: Value = serde_json::from_str(json_str).ok()?;
-    let raw_tag = doc.get("tag_name").and_then(Value::as_str)?;
+    let doc: RawRelease<'_> = serde_json::from_str(json_str).ok()?;
+    let raw_tag = doc.tag_name?;
     let version = raw_tag.trim().trim_start_matches(['v', 'V']).to_string();
     parse_dotnet_version(&version)?;
-    let assets = doc.get("assets").and_then(Value::as_array)?;
 
     let mut checksums_url: Option<String> = None;
     let mut versioned_installer: Option<(String, String, u64)> = None;
     let mut generic_installer: Option<(String, String, u64)> = None;
     let expected_versioned = format!("Mochi-Setup-{version}.exe");
 
-    for asset in assets {
-        let Some(name) = asset.get("name").and_then(Value::as_str) else {
+    for asset in doc.assets {
+        let Some(name) = asset.name else {
             continue;
         };
-        let Some(url) = asset.get("browser_download_url").and_then(Value::as_str) else {
+        let Some(url) = asset.browser_download_url else {
             continue;
         };
-        if !is_trusted_release_url(url) {
+        if !is_trusted_release_url(&url) {
             continue;
         }
-        let size = asset.get("size").and_then(Value::as_u64).unwrap_or(0);
+        let size = asset.size;
         if name.eq_ignore_ascii_case("SHA256SUMS.txt") {
-            checksums_url = Some(url.to_string());
+            checksums_url = Some(url.into_owned());
         } else if name.eq_ignore_ascii_case(&expected_versioned) {
-            versioned_installer = Some((name.to_string(), url.to_string(), size));
+            versioned_installer = Some((name.into_owned(), url.into_owned(), size));
         } else if name.eq_ignore_ascii_case("Mochi-Setup.exe") {
-            generic_installer = Some((name.to_string(), url.to_string(), size));
+            generic_installer = Some((name.into_owned(), url.into_owned(), size));
         }
     }
 
@@ -106,19 +151,20 @@ fn parse_dotnet_version(s: &str) -> Option<(i32, i32, i32, i32)> {
     if trimmed.is_empty() {
         return None;
     }
-    let parts: Vec<&str> = trimmed.split('.').collect();
-    if !(2..=4).contains(&parts.len()) {
-        return None;
-    }
     let mut nums = [0i32; 4];
-    for (i, p) in parts.iter().enumerate() {
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+    let mut count = 0usize;
+    for p in trimmed.split('.') {
+        if count >= 4 || p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        nums[i] = p.parse::<i32>().ok()?;
+        nums[count] = p.parse::<i32>().ok()?;
+        count += 1;
     }
-    let build = if parts.len() >= 3 { nums[2] } else { -1 };
-    let rev = if parts.len() == 4 { nums[3] } else { -1 };
+    if count < 2 {
+        return None;
+    }
+    let build = if count >= 3 { nums[2] } else { -1 };
+    let rev = if count == 4 { nums[3] } else { -1 };
     Some((nums[0], nums[1], build, rev))
 }
 

@@ -1,12 +1,15 @@
 use std::ffi::c_void;
+use std::fmt;
 use std::io::Write;
 use std::path::Path;
+use std::sync::OnceLock;
 
-use url::Url;
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WINHTTP_DECOMPRESSION_FLAG_DEFLATE, WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
     WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
     WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
@@ -34,16 +37,255 @@ impl Drop for WinHttpHandle {
     }
 }
 
+struct SharedSession(*mut c_void);
+
+// SAFETY: Per Microsoft WinHTTP documentation, a single session HINTERNET returned by
+// `WinHttpOpen` is thread-safe for concurrent `WinHttpConnect` calls and pools TCP/TLS
+// connections and WPAD proxy configuration across requests.
+unsafe impl Send for SharedSession {}
+// SAFETY: Same WinHTTP thread-safety guarantee for shared session handles.
+unsafe impl Sync for SharedSession {}
+
+fn shared_winhttp_session() -> Result<*mut c_void, HttpError> {
+    static SESSION: OnceLock<Option<SharedSession>> = OnceLock::new();
+    let opt = SESSION.get_or_init(|| {
+        let ua = to_wide("Mochi/1.0");
+        // SAFETY: `ua` is NUL-terminated UTF-16.
+        let session = unsafe {
+            WinHttpOpen(
+                PCWSTR(ua.as_ptr()),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            )
+        };
+        if session.is_null() {
+            return None;
+        }
+        let http2 = WINHTTP_PROTOCOL_FLAG_HTTP2.to_ne_bytes();
+        // SAFETY: Enabling HTTP/2 on valid session handle; best-effort if OS doesn't support it.
+        unsafe {
+            let _ = WinHttpSetOption(
+                Some(session),
+                WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+                Some(&http2),
+            );
+        }
+        let decomp =
+            (WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE).to_ne_bytes();
+        // SAFETY: Enabling automatic gzip/deflate decompression on valid session handle.
+        unsafe {
+            let _ = WinHttpSetOption(Some(session), WINHTTP_OPTION_DECOMPRESSION, Some(&decomp));
+        }
+        Some(SharedSession(session))
+    });
+    opt.as_ref().map(|s| s.0).ok_or(HttpError::OpenFailed)
+}
+
 struct SentRequest {
-    // Drop order matters: close request before connection before session.
+    // Drop order matters: close request before connection (shared session outlives both).
     req: WinHttpHandle,
     _conn: WinHttpHandle,
-    _session: WinHttpHandle,
     status: u32,
 }
 
-fn validate_http_url(url_str: &str) -> Result<Url, HttpError> {
-    let parsed = Url::parse(url_str)?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedUrl {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+    path: String,
+    query: Option<String>,
+}
+
+impl ParsedUrl {
+    fn parse(raw: &str) -> Result<Self, HttpError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+            return Err(HttpError::InvalidUrl);
+        }
+        let (scheme_raw, rest) = trimmed.split_once("://").ok_or(HttpError::InvalidUrl)?;
+        if scheme_raw.is_empty()
+            || !scheme_raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return Err(HttpError::InvalidUrl);
+        }
+        let scheme = scheme_raw.to_ascii_lowercase();
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if authority.is_empty() || authority.contains('\\') {
+            return Err(HttpError::MissingHost);
+        }
+        let host_port = match authority.rsplit_once('@') {
+            Some((_, hp)) => hp,
+            None => authority,
+        };
+        let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+            let close = after_open.find(']').ok_or(HttpError::InvalidUrl)?;
+            let host_str = &host_port[..close + 2];
+            let rem = &after_open[close + 1..];
+            let port = if let Some(p) = rem.strip_prefix(':') {
+                Some(p.parse::<u16>().map_err(|_| HttpError::InvalidUrl)?)
+            } else if rem.is_empty() {
+                None
+            } else {
+                return Err(HttpError::InvalidUrl);
+            };
+            (host_str.to_ascii_lowercase(), port)
+        } else {
+            let (h, port) = match host_port.split_once(':') {
+                Some((h, p)) => (
+                    h,
+                    Some(p.parse::<u16>().map_err(|_| HttpError::InvalidUrl)?),
+                ),
+                None => (host_port, None),
+            };
+            if h.is_empty()
+                || !h
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            {
+                return Err(HttpError::InvalidUrl);
+            }
+            (h.to_ascii_lowercase(), port)
+        };
+
+        let tail = &rest[auth_end..];
+        let no_frag = tail.split_once('#').map_or(tail, |(before, _)| before);
+        let (path_part, query) = match no_frag.split_once('?') {
+            Some((p, q)) => (p, Some(q.to_string())),
+            None => (no_frag, None),
+        };
+        let path = if path_part.is_empty() {
+            "/".to_string()
+        } else if path_part.starts_with('/') {
+            path_part.to_string()
+        } else {
+            format!("/{path_part}")
+        };
+
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            path,
+            query,
+        })
+    }
+
+    fn scheme(&self) -> &str {
+        &self.scheme
+    }
+
+    fn host_str(&self) -> Option<&str> {
+        (!self.host.is_empty()).then_some(self.host.as_str())
+    }
+
+    fn port_or_known_default(&self) -> Option<u16> {
+        self.port.or(match self.scheme.as_str() {
+            "http" => Some(80),
+            "https" => Some(443),
+            _ => None,
+        })
+    }
+
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn query(&self) -> Option<&str> {
+        self.query.as_deref()
+    }
+
+    fn join(&self, location: &str) -> Result<Self, HttpError> {
+        let loc = location.trim();
+        if loc.is_empty() || loc.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+            return Err(HttpError::InvalidUrl);
+        }
+        if loc.contains("://") {
+            return Self::parse(loc);
+        }
+        if let Some(rest) = loc.strip_prefix("//") {
+            return Self::parse(&format!("{}://{rest}", self.scheme));
+        }
+        let no_frag = loc.split_once('#').map_or(loc, |(before, _)| before);
+        if let Some(q) = no_frag.strip_prefix('?') {
+            return Ok(Self {
+                scheme: self.scheme.clone(),
+                host: self.host.clone(),
+                port: self.port,
+                path: self.path.clone(),
+                query: Some(q.to_string()),
+            });
+        }
+        let (raw_path, query) = match no_frag.split_once('?') {
+            Some((p, q)) => (p, Some(q.to_string())),
+            None => (no_frag, None),
+        };
+        let combined = if raw_path.starts_with('/') {
+            raw_path.to_string()
+        } else {
+            let base_dir = match self.path.rfind('/') {
+                Some(idx) => &self.path[..=idx],
+                None => "/",
+            };
+            format!("{base_dir}{raw_path}")
+        };
+        Ok(Self {
+            scheme: self.scheme.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            path: normalize_path(&combined),
+            query,
+        })
+    }
+}
+
+impl fmt::Display for ParsedUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}://{}", self.scheme, self.host)?;
+        if let Some(p) = self.port {
+            write!(f, ":{p}")?;
+        }
+        write!(f, "{}", self.path)?;
+        if let Some(ref q) = self.query {
+            write!(f, "?{q}")?;
+        }
+        Ok(())
+    }
+}
+
+fn normalize_path(path: &str) -> String {
+    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            s => segs.push(s),
+        }
+    }
+    if segs.is_empty() {
+        return "/".to_string();
+    }
+    let mut out = String::with_capacity(path.len());
+    for s in segs {
+        out.push('/');
+        out.push_str(s);
+    }
+    if trailing_slash {
+        out.push('/');
+    }
+    out
+}
+
+fn validate_http_url(url_str: &str) -> Result<ParsedUrl, HttpError> {
+    let parsed = ParsedUrl::parse(url_str)?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(HttpError::UnsupportedScheme);
     }
@@ -96,7 +338,7 @@ fn validate_header(name: &str, value: &str) -> Result<(), HttpError> {
     Ok(())
 }
 
-fn same_origin(a: &Url, b: &Url) -> bool {
+fn same_origin(a: &ParsedUrl, b: &ParsedUrl) -> bool {
     a.scheme() == b.scheme()
         && a.host_str()
             .zip(b.host_str())
@@ -106,8 +348,8 @@ fn same_origin(a: &Url, b: &Url) -> bool {
 
 fn filter_redirect_headers<'a>(
     headers: &[(&'a str, &'a str)],
-    from: &Url,
-    to: &Url,
+    from: &ParsedUrl,
+    to: &ParsedUrl,
 ) -> Vec<(&'a str, &'a str)> {
     if same_origin(from, to) {
         return headers.to_vec();
@@ -125,7 +367,7 @@ fn filter_redirect_headers<'a>(
 
 fn send_winhttp_request(
     method: &str,
-    parsed: &Url,
+    parsed: &ParsedUrl,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
     timeout_ms: i32,
@@ -149,27 +391,7 @@ fn send_winhttp_request(
         _ => 0,
     };
 
-    let ua = to_wide("Mochi/1.0");
-    // SAFETY: `ua` is NUL-terminated UTF-16.
-    let session = unsafe {
-        WinHttpOpen(
-            PCWSTR(ua.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        )
-    };
-    if session.is_null() {
-        return Err(HttpError::OpenFailed);
-    }
-    let session_guard = WinHttpHandle(session);
-    // SAFETY: `session` is valid.
-    if unsafe { WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms) }
-        .is_err()
-    {
-        return Err(HttpError::SetTimeoutsFailed);
-    }
+    let session = shared_winhttp_session()?;
 
     let host_w = to_wide(host);
     // SAFETY: `session` and `host_w` are valid.
@@ -202,6 +424,11 @@ fn send_winhttp_request(
         return Err(HttpError::OpenRequestFailed);
     }
     let req_guard = WinHttpHandle(req);
+
+    // SAFETY: Setting per-request timeouts on `req` so concurrent requests don't race on session.
+    if unsafe { WinHttpSetTimeouts(req, timeout_ms, timeout_ms, timeout_ms, timeout_ms) }.is_err() {
+        return Err(HttpError::SetTimeoutsFailed);
+    }
 
     let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
     // SAFETY: `req` is valid and `policy` is a 4-byte DWORD option value.
@@ -258,7 +485,6 @@ fn send_winhttp_request(
     Ok(SentRequest {
         req: req_guard,
         _conn: conn_guard,
-        _session: session_guard,
         status,
     })
 }
@@ -275,7 +501,7 @@ pub fn http_request(
 
     const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
     let mut out = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
+    let mut chunk = [0u8; 16 * 1024];
     loop {
         let mut avail = 0u32;
         // SAFETY: `sent.req.0` is valid.
@@ -313,9 +539,11 @@ pub fn http_request(
         }
     }
 
+    let body = String::from_utf8(out)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     Ok(HttpResponse {
         status: sent.status,
-        body: String::from_utf8_lossy(&out).into_owned(),
+        body,
     })
 }
 
@@ -394,7 +622,7 @@ fn download_stream(
         }
 
         let mut total = 0usize;
-        let mut chunk = [0u8; 64 * 1024];
+        let mut chunk = [0u8; 16 * 1024];
         loop {
             let mut avail = 0u32;
             // SAFETY: `sent.req.0` is valid.
@@ -458,6 +686,17 @@ pub fn http_download_bytes(
     Ok(buf)
 }
 
+pub fn http_download_to_writer(
+    url_str: &str,
+    headers: &[(&str, &str)],
+    timeout_ms: i32,
+    max_bytes: usize,
+    allow_url: fn(&str) -> bool,
+    sink: &mut dyn Write,
+) -> Result<u64, HttpError> {
+    download_stream(url_str, headers, timeout_ms, max_bytes, allow_url, sink)
+}
+
 pub fn http_download_to_file(
     url_str: &str,
     dest: &Path,
@@ -485,7 +724,22 @@ pub fn http_download_to_file(
 }
 
 pub fn url_encode(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
 }
 
 pub fn is_safe_external_url(url: &str) -> bool {
@@ -493,13 +747,15 @@ pub fn is_safe_external_url(url: &str) -> bool {
     if trimmed.chars().any(char::is_control) {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("ms-settings:") {
+    if trimmed
+        .get(..12)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ms-settings:"))
+    {
         return !trimmed
             .chars()
             .any(|c| c.is_whitespace() || c == '"' || c == '\'');
     }
-    let Ok(parsed) = Url::parse(trimmed) else {
+    let Ok(parsed) = ParsedUrl::parse(trimmed) else {
         return false;
     };
     match parsed.scheme() {
@@ -575,11 +831,9 @@ pub fn open_local_path(path: &str) {
 mod tests {
     use std::path::Path;
 
-    use url::Url;
-
     use super::{
-        ensure_parent_dir, filter_redirect_headers, http_request, is_safe_external_url,
-        is_safe_local_path, validate_header, validate_http_url, validate_method,
+        ParsedUrl, ensure_parent_dir, filter_redirect_headers, http_request, is_safe_external_url,
+        is_safe_local_path, url_encode, validate_header, validate_http_url, validate_method,
     };
 
     #[test]
@@ -638,10 +892,10 @@ mod tests {
             ("Proxy-Authorization", "Basic abc"),
             ("Accept", "application/octet-stream"),
         ];
-        let origin = Url::parse("https://github.com/a/b").unwrap();
-        let same = Url::parse("https://github.com/c/d").unwrap();
-        let other_host = Url::parse("https://objects.githubusercontent.com/asset").unwrap();
-        let other_port = Url::parse("https://github.com:8443/c/d").unwrap();
+        let origin = ParsedUrl::parse("https://github.com/a/b").unwrap();
+        let same = ParsedUrl::parse("https://github.com/c/d").unwrap();
+        let other_host = ParsedUrl::parse("https://objects.githubusercontent.com/asset").unwrap();
+        let other_port = ParsedUrl::parse("https://github.com:8443/c/d").unwrap();
 
         assert_eq!(filter_redirect_headers(&headers, &origin, &same).len(), 4);
         assert_eq!(
@@ -652,6 +906,11 @@ mod tests {
             filter_redirect_headers(&headers, &origin, &other_port),
             vec![("Accept", "application/octet-stream")]
         );
+        assert_eq!(
+            origin.join("../x?k=1").unwrap().to_string(),
+            "https://github.com/x?k=1"
+        );
+        assert_eq!(url_encode("hello world+a/b"), "hello+world%2Ba%2Fb");
     }
 
     #[test]

@@ -6,11 +6,6 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let argv: Vec<OsString> = std::env::args_os().collect();
-    if let Ok(matches) = cli::command().try_get_matches_from(&argv) {
-        let (command, sub) = matches.subcommand().unwrap_or((cli::ROOT, &matches));
-        if let Some(code) = units::dispatch(command, sub) {
-            return code;
-        }
-    }
-    ExitCode::from(1)
+    let (command, args) = cli::parse_argv(&argv);
+    units::dispatch(command, &args).unwrap_or(ExitCode::from(1))
 }

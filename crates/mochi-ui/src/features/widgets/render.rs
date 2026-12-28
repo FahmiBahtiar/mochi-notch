@@ -21,6 +21,7 @@ pub(crate) fn resolve_svg_icon(key: &str) -> &str {
         "mark:claude" => "simple:claude",
         "mark:cursor" => "simple:cursor",
         "mark:codex" => "lucide:square-terminal",
+        "mark:antigravity" => "simple:antigravity",
         "\u{E992}" => "lucide:volume",
         "\u{E993}" => "lucide:volume-1",
         "\u{E994}" | "\u{E995}" => "lucide:volume-2",

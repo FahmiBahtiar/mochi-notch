@@ -8,15 +8,11 @@ pub const MAX_SHELF_ITEMS: usize = 30;
 pub const MAX_THUMB_BYTES: u64 = 25 * 1024 * 1024;
 
 pub fn is_image_extension(path: &str) -> bool {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "tif" | "tiff"
-    )
+    let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    const EXTS: &[&str] = &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"];
+    EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
 pub fn shelf_display_name(path: &str) -> String {

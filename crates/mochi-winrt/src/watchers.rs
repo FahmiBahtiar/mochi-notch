@@ -9,16 +9,17 @@ use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, RECT, WAIT_O
 use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SNATIVELANGUAGENAME};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-    CoSetProxyBlanket, EOLE_AUTHENTICATION_CAPABILITIES, RPC_C_AUTHN_LEVEL_CALL,
-    RPC_C_IMP_LEVEL_IMPERSONATE,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoSetProxyBlanket, EOLE_AUTHENTICATION_CAPABILITIES,
+    RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
-    RegCloseKey, RegEnumKeyExW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW,
+    RegEnumKeyExW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW,
 };
-use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, WaitForMultipleObjects};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForMultipleObjects,
+};
 use windows::Win32::System::Variant::{VARIANT, VariantClear};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
@@ -38,9 +39,24 @@ use windows_core::{BSTR, PCWSTR, PWSTR};
 use crate::audio::file_description;
 use crate::native::to_wide;
 use crate::paths::{Glyphs, HudKind, HudMessage};
+use crate::raii::{ComGuard, EventHandle, HandleGuard, RegKeyGuard, WatcherHandle};
 use crate::strings::{Language, LiveLanguage};
 
-pub fn create_single_instance_mutex() -> Option<HANDLE> {
+/// RAII guard for the process single-instance mutex (`Mochi.SingleInstance`).
+pub struct SingleInstanceMutex(HANDLE);
+
+impl Drop for SingleInstanceMutex {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was created by `CreateMutexW`.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub fn create_single_instance_mutex() -> Option<SingleInstanceMutex> {
     let name = to_wide("Mochi.SingleInstance");
     // SAFETY: `name` is NUL-terminated UTF-16.
     let h = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) }.ok()?;
@@ -53,8 +69,17 @@ pub fn create_single_instance_mutex() -> Option<HANDLE> {
         }
         None
     } else {
-        Some(h)
+        Some(SingleInstanceMutex(h))
     }
+}
+
+fn eq_utf16_ascii(wide: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    wide.len() == bytes.len()
+        && wide
+            .iter()
+            .zip(bytes.iter())
+            .all(|(&w, &b)| w == u16::from(b))
 }
 
 pub fn windows_wants_quiet() -> bool {
@@ -101,8 +126,10 @@ pub fn detect_fullscreen(
         }
         let mut cls = [0u16; 256];
         let len = GetClassNameW(fg, &mut cls) as usize;
-        let class_name = String::from_utf16_lossy(&cls[..len]);
-        !matches!(class_name.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd")
+        let wide = &cls[..len];
+        !(eq_utf16_ascii(wide, "Progman")
+            || eq_utf16_ascii(wide, "WorkerW")
+            || eq_utf16_ascii(wide, "Shell_TrayWnd"))
     }
 }
 
@@ -299,10 +326,7 @@ pub fn start_brightness_watcher(
         .name("mochi-brightness".to_string())
         .stack_size(256 * 1024)
         .spawn(move || {
-            // SAFETY: Initializes COM MTA on this WMI watcher thread.
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
+            let _com = ComGuard::mta();
             // SAFETY: CoCreateInstance creates WbemLocator.
             let Ok(locator): windows_core::Result<IWbemLocator> =
                 (unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) })
@@ -338,6 +362,31 @@ pub fn start_brightness_watcher(
                 );
             }
             let wql = BSTR::from("WQL");
+            // Exit early on desktop systems without a WMI backlight panel so we
+            // don't keep a WMI event thread and periodic RPC timeout alive.
+            let probe_q = BSTR::from("SELECT Active FROM WmiMonitorBrightness");
+            // SAFETY: Checking if any `WmiMonitorBrightness` instance exists.
+            let has_panel = unsafe {
+                svc.ExecQuery(
+                    &wql,
+                    &probe_q,
+                    WBEM_GENERIC_FLAG_TYPE(
+                        WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0,
+                    ),
+                    None,
+                )
+            }
+            .ok()
+            .is_some_and(|probe_enum| {
+                let mut objs: [Option<IWbemClassObject>; 1] = [None];
+                let mut returned = 0u32;
+                // SAFETY: Reading up to one WMI brightness instance with short timeout.
+                unsafe { probe_enum.Next(500, &mut objs, &raw mut returned) }.is_ok()
+                    && returned > 0
+            });
+            if !has_panel {
+                return;
+            }
             let query = BSTR::from("SELECT * FROM WmiMonitorBrightnessEvent");
             // SAFETY: Executing WMI event notification query.
             let Ok(enumerator) = (unsafe {
@@ -356,8 +405,8 @@ pub fn start_brightness_watcher(
             while !stop.load(Ordering::Relaxed) {
                 let mut objs: [Option<IWbemClassObject>; 1] = [None];
                 let mut returned = 0u32;
-                // SAFETY: Waiting up to 1000ms for next brightness event.
-                let hr = unsafe { enumerator.Next(1000, &mut objs, &raw mut returned) };
+                // SAFETY: Waiting up to 10s for next brightness event (returns immediately on event).
+                let hr = unsafe { enumerator.Next(10_000, &mut objs, &raw mut returned) };
                 if hr.is_err() || returned == 0 {
                     continue;
                 }
@@ -395,15 +444,19 @@ pub fn start_network_watcher(
     stop: Arc<AtomicBool>,
     lang: impl Into<LiveLanguage>,
     on_msg: Arc<dyn Fn(HudMessage, bool) + Send + Sync>,
-) {
+) -> WatcherHandle {
     let lang = lang.into();
+    let wake = Arc::new((Mutex::new(false), Condvar::new()));
+    let wake_thread = Arc::clone(&wake);
+    let stop_handle = Arc::clone(&stop);
+    let wake_handle = Arc::clone(&wake);
     std::thread::Builder::new()
         .name("mochi-network".to_string())
         .stack_size(256 * 1024)
         .spawn(move || {
-            let wake = Arc::new((Mutex::new(false), Condvar::new()));
-            let wake_cb = Arc::clone(&wake);
-            let _token = NetworkInformation::NetworkStatusChanged(
+            let _com = ComGuard::mta();
+            let wake_cb = Arc::clone(&wake_thread);
+            let token = NetworkInformation::NetworkStatusChanged(
                 &windows::Networking::Connectivity::NetworkStatusChangedEventHandler::new(
                     move |_| {
                         let (lock, cv) = &*wake_cb;
@@ -414,15 +467,14 @@ pub fn start_network_watcher(
                         Ok(())
                     },
                 ),
-            );
+            )
+            .ok();
             let (mut prev_conn, mut prev_name, _) = read_network();
             while !stop.load(Ordering::Relaxed) {
-                let (lock, cv) = &*wake;
+                let (lock, cv) = &*wake_thread;
                 if let Ok(guard) = lock.lock() {
-                    let (mut g, _) = cv
-                        .wait_timeout_while(guard, Duration::from_secs(5), |d| {
-                            !*d && !stop.load(Ordering::Relaxed)
-                        })
+                    let mut g = cv
+                        .wait_while(guard, |d| !*d && !stop.load(Ordering::Relaxed))
                         .unwrap_or_else(|e| e.into_inner());
                     if !*g {
                         continue;
@@ -435,6 +487,9 @@ pub fn start_network_watcher(
                 std::thread::sleep(Duration::from_millis(1500));
                 if let Ok(mut g) = lock.lock() {
                     *g = false;
+                }
+                if stop.load(Ordering::Relaxed) {
+                    break;
                 }
                 let (conn, name, wifi) = read_network();
                 if conn == prev_conn && name == prev_name {
@@ -457,8 +512,18 @@ pub fn start_network_watcher(
                 msg.kind = HudKind::Network;
                 on_msg(msg, came_back);
             }
+            if let Some(tok) = token {
+                let _ = NetworkInformation::RemoveNetworkStatusChanged(tok);
+            }
         })
         .ok();
+    WatcherHandle::new(move || {
+        stop_handle.store(true, Ordering::Relaxed);
+        let (lock, cv) = &*wake_handle;
+        if let Ok(_g) = lock.lock() {
+            cv.notify_all();
+        }
+    })
 }
 
 fn read_network() -> (bool, Option<String>, bool) {
@@ -480,7 +545,14 @@ fn read_network() -> (bool, Option<String>, bool) {
 pub fn start_camera_watcher(
     stop: Arc<AtomicBool>,
     on_change: Arc<dyn Fn(Vec<String>) + Send + Sync>,
-) {
+) -> WatcherHandle {
+    // SAFETY: Creating manual-reset stop event shared between watcher thread and stop handle.
+    let stop_ev = unsafe { CreateEventW(None, true, false, None) }
+        .ok()
+        .map(|h| Arc::new(EventHandle(h)));
+    let stop_ev_thread = stop_ev.clone();
+    let stop_handle = Arc::clone(&stop);
+
     std::thread::Builder::new()
         .name("mochi-camera".to_string())
         .stack_size(256 * 1024)
@@ -489,10 +561,10 @@ pub fn start_camera_watcher(
             on_change(initial);
 
             let path = to_wide(
-                "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore",
+                "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam",
             );
             let mut hkey = Default::default();
-            // SAFETY: Opening HKCU ConsentStore key for change notifications.
+            // SAFETY: Opening HKCU webcam ConsentStore key for change notifications.
             if unsafe {
                 RegOpenKeyExW(
                     HKEY_CURRENT_USER,
@@ -506,24 +578,22 @@ pub fn start_camera_watcher(
             {
                 return;
             }
+            let hkey = RegKeyGuard(hkey);
             // SAFETY: Creating auto-reset event for RegNotifyChangeKeyValue.
             let Ok(ev) = (unsafe { CreateEventW(None, false, false, None) }) else {
-                // SAFETY: Closing registry key.
-                unsafe {
-                    let _ = RegCloseKey(hkey);
-                }
                 return;
             };
+            let ev = HandleGuard(ev);
             let mut armed = false;
             while !stop.load(Ordering::Relaxed) {
                 if !armed {
                     // SAFETY: Arming async registry change notification once until signaled.
                     let err = unsafe {
                         RegNotifyChangeKeyValue(
-                            hkey,
+                            hkey.raw(),
                             true,
                             REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
-                            Some(ev),
+                            Some(ev.raw()),
                             true,
                         )
                     };
@@ -532,28 +602,43 @@ pub fn start_camera_watcher(
                     }
                     armed = true;
                 }
-                let handles = [ev];
-                // SAFETY: Waiting up to 2000ms so `stop` is checked without re-arming registry notifications.
-                let wait = unsafe { WaitForMultipleObjects(&handles, false, 2000) };
+                let wait = if let Some(ref sev) = stop_ev_thread {
+                    let handles = [ev.raw(), sev.raw()];
+                    // SAFETY: Both event handles are owned and live for the entire wait.
+                    unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }
+                } else {
+                    let handles = [ev.raw()];
+                    // SAFETY: Fallback bounded wait if stop event creation failed.
+                    unsafe { WaitForMultipleObjects(&handles, false, 2000) }
+                };
                 if wait == WAIT_OBJECT_0 {
                     armed = false;
                     std::thread::sleep(Duration::from_millis(200));
-                    on_change(read_camera_apps());
+                    if !stop.load(Ordering::Relaxed) {
+                        on_change(read_camera_apps());
+                    }
+                } else if stop_ev_thread.is_some() {
+                    break;
                 }
-            }
-            // SAFETY: Closing event and registry key.
-            unsafe {
-                let _ = CloseHandle(ev);
-                let _ = RegCloseKey(hkey);
             }
         })
         .ok();
+
+    WatcherHandle::new(move || {
+        stop_handle.store(true, Ordering::Relaxed);
+        if let Some(ref sev) = stop_ev {
+            // SAFETY: Signaling the manual-reset stop event wakes `WaitForMultipleObjects`.
+            unsafe {
+                let _ = SetEvent(sev.raw());
+            }
+        }
+    })
 }
 
 pub fn read_camera_apps() -> Vec<String> {
     let base = "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam";
     let wbase = to_wide(base);
-    let mut root = Default::default();
+    let mut root_raw = Default::default();
     // SAFETY: Opening webcam ConsentStore key.
     if unsafe {
         RegOpenKeyExW(
@@ -561,46 +646,49 @@ pub fn read_camera_apps() -> Vec<String> {
             PCWSTR(wbase.as_ptr()),
             Some(0),
             KEY_READ,
-            &raw mut root,
+            &raw mut root_raw,
         )
     }
     .is_err()
     {
         return Vec::new();
     }
+    let root = RegKeyGuard(root_raw);
     let mut apps = BTreeSet::new();
-    for sub in enum_subkeys(root) {
+    for sub in enum_subkeys(root.raw()) {
         if sub == "NonPackaged" {
-            let wnp = to_wide(&format!("{base}\\NonPackaged"));
-            let mut np_key = Default::default();
-            // SAFETY: Opening NonPackaged subkey.
+            let wnp = to_wide("NonPackaged");
+            let mut np_raw = Default::default();
+            // SAFETY: Opening NonPackaged subkey relative to `root`.
             if unsafe {
                 RegOpenKeyExW(
-                    HKEY_CURRENT_USER,
+                    root.raw(),
                     PCWSTR(wnp.as_ptr()),
                     Some(0),
                     KEY_READ,
-                    &raw mut np_key,
+                    &raw mut np_raw,
                 )
             }
             .is_ok()
             {
-                for exe in enum_subkeys(np_key) {
-                    let wexe = to_wide(&format!("{base}\\NonPackaged\\{exe}"));
-                    let mut app_key = Default::default();
-                    // SAFETY: Opening app subkey.
+                let np_key = RegKeyGuard(np_raw);
+                for exe in enum_subkeys(np_key.raw()) {
+                    let wexe = to_wide(&exe);
+                    let mut app_raw = Default::default();
+                    // SAFETY: Opening app subkey relative to `np_key`.
                     if unsafe {
                         RegOpenKeyExW(
-                            HKEY_CURRENT_USER,
+                            np_key.raw(),
                             PCWSTR(wexe.as_ptr()),
                             Some(0),
                             KEY_READ,
-                            &raw mut app_key,
+                            &raw mut app_raw,
                         )
                     }
                     .is_ok()
                     {
-                        if reg_in_use(app_key) {
+                        let app_key = RegKeyGuard(app_raw);
+                        if reg_in_use(app_key.raw()) {
                             let path = exe.replace('#', "\\");
                             let name = file_description(&path).unwrap_or_else(|| {
                                 Path::new(&path)
@@ -610,46 +698,31 @@ pub fn read_camera_apps() -> Vec<String> {
                             });
                             apps.insert(name);
                         }
-                        // SAFETY: Closing app key.
-                        unsafe {
-                            let _ = RegCloseKey(app_key);
-                        }
                     }
-                }
-                // SAFETY: Closing NonPackaged key.
-                unsafe {
-                    let _ = RegCloseKey(np_key);
                 }
             }
         } else {
-            let wapp = to_wide(&format!("{base}\\{sub}"));
-            let mut app_key = Default::default();
-            // SAFETY: Opening packaged app subkey.
+            let wapp = to_wide(&sub);
+            let mut app_raw = Default::default();
+            // SAFETY: Opening packaged app subkey relative to `root`.
             if unsafe {
                 RegOpenKeyExW(
-                    HKEY_CURRENT_USER,
+                    root.raw(),
                     PCWSTR(wapp.as_ptr()),
                     Some(0),
                     KEY_READ,
-                    &raw mut app_key,
+                    &raw mut app_raw,
                 )
             }
             .is_ok()
             {
-                if reg_in_use(app_key) {
+                let app_key = RegKeyGuard(app_raw);
+                if reg_in_use(app_key.raw()) {
                     let name = sub.split('_').next().unwrap_or(&sub).to_string();
                     apps.insert(name);
                 }
-                // SAFETY: Closing app key.
-                unsafe {
-                    let _ = RegCloseKey(app_key);
-                }
             }
         }
-    }
-    // SAFETY: Closing root webcam key.
-    unsafe {
-        let _ = RegCloseKey(root);
     }
     apps.into_iter().collect()
 }
@@ -725,8 +798,9 @@ pub fn is_motion_reduced() -> bool {
         )
     };
     let anim_off = ok.is_ok() && anim == 0;
-    let saver = windows::System::Power::PowerManager::EnergySaverStatus()
-        .is_ok_and(|s| s == windows::System::Power::EnergySaverStatus::On);
+    let mut pwr = SYSTEM_POWER_STATUS::default();
+    // SAFETY: Querying Win32 battery-saver flag without WinRT activation.
+    let saver = unsafe { GetSystemPowerStatus(&raw mut pwr) }.is_ok() && pwr.SystemStatusFlag != 0;
     anim_off || saver
 }
 

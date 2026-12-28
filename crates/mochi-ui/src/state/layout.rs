@@ -94,6 +94,14 @@ impl NotchApp {
     }
 
     pub fn tab_active_width(&self, idx: usize, factories: Option<&D2dFactories>) -> f64 {
+        let key = (self.lang, factories.is_some());
+        if self.tab_active_widths_key == Some(key) {
+            return self.tab_active_widths[idx];
+        }
+        self.measure_tab_active_width(idx, factories)
+    }
+
+    fn measure_tab_active_width(&self, idx: usize, factories: Option<&D2dFactories>) -> f64 {
         let label = self.tab_label(idx);
         let lw = if let Some(f) = factories {
             f64::from(
@@ -110,12 +118,24 @@ impl NotchApp {
         (24.0 + lw + 12.0).clamp(54.0, 92.0)
     }
 
+    pub fn ensure_tab_active_widths(&mut self, factories: Option<&D2dFactories>) {
+        let key = (self.lang, factories.is_some());
+        if self.tab_active_widths_key == Some(key) {
+            return;
+        }
+        for i in 0..TAB_COUNT {
+            self.tab_active_widths[i] = self.measure_tab_active_width(i, factories);
+        }
+        self.tab_active_widths_key = Some(key);
+    }
+
     pub fn sync_tab_dock_targets(&mut self, factories: Option<&D2dFactories>) {
+        self.ensure_tab_active_widths(factories);
         let active = self.page as usize;
         let mut x = 0.0;
         for i in 0..TAB_COUNT {
             let w = if i == active {
-                self.tab_active_width(i, factories)
+                self.tab_active_widths[i]
             } else {
                 TAB_INACTIVE_W
             };

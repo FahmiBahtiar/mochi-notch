@@ -153,7 +153,7 @@ impl SystemSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TelemetryHistory {
     pub cpu_pct: VecDeque<f32>,
     pub gpu_pct: VecDeque<f32>,
@@ -163,7 +163,24 @@ pub struct TelemetryHistory {
     pub disk_mbps: VecDeque<f32>,
 }
 
+impl Default for TelemetryHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TelemetryHistory {
+    pub fn new() -> Self {
+        Self {
+            cpu_pct: VecDeque::with_capacity(HISTORY_CAP),
+            gpu_pct: VecDeque::with_capacity(HISTORY_CAP),
+            ram_pct: VecDeque::with_capacity(HISTORY_CAP),
+            net_rx_mbps: VecDeque::with_capacity(HISTORY_CAP),
+            net_tx_mbps: VecDeque::with_capacity(HISTORY_CAP),
+            disk_mbps: VecDeque::with_capacity(HISTORY_CAP),
+        }
+    }
+
     pub fn push(&mut self, snap: &SystemSnapshot) {
         push_ring(&mut self.cpu_pct, clamp_pct(snap.cpu.usage_pct));
         push_ring(&mut self.gpu_pct, clamp_pct(snap.primary_gpu_usage_pct()));

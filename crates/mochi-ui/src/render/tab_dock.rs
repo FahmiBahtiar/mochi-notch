@@ -15,6 +15,7 @@ pub(super) fn draw_flight_nav(
     center_x: f32,
     x_bounds: (f32, f32),
     y_band: (f32, f32),
+    unread_notifs: usize,
 ) {
     let (min_x, max_x) = x_bounds;
     let (hy, hh) = y_band;
@@ -96,7 +97,6 @@ pub(super) fn draw_flight_nav(
     ctx.surf
         .fill_glass_specular_rounded(pill_rect, pill_r, 0.35);
 
-    let unread_notifs = app.unread_notifications_count();
     let mut cur_x = slots_x;
     for i in 0..TAB_COUNT {
         let sw = slot_w[i];
@@ -159,11 +159,14 @@ pub(super) fn draw_flight_nav(
             let lx = tx + 23.0;
             let lw = (sw - 29.0).max(1.0);
             let slide = (1.0 - label_prog) * 6.0;
+            // Use stable `target_w` as DirectWrite layout box inside `push_clip`
+            // so `LayoutCache` hits 100% across tab width spring animations.
+            let layout_w = (target_w - 21.0).max(24.0);
             ctx.surf.push_clip(lx, slot_y, lw, slot_h);
             ctx.surf.draw_text(
                 ctx.factories,
                 label,
-                RectF::new(lx + slide, slot_y, lw + 8.0, slot_h),
+                RectF::new(lx + slide, slot_y, layout_w, slot_h),
                 TextStyle::new(FontKind::Ui, 11.0, TEXT_PRIMARY.with_alpha(label_prog))
                     .semibold()
                     .align(HAlign::Left, VAlign::Center),

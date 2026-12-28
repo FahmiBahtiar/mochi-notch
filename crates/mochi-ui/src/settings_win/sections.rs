@@ -281,8 +281,9 @@ pub(super) fn draw_lower_sections(
         ("Claude Code", "claude", st.cached_agents.claude),
         ("Cursor", "cursor", st.cached_agents.cursor),
         ("Codex", "codex", st.cached_agents.codex),
+        ("Antigravity", "antigravity", st.cached_agents.antigravity),
     ];
-    let agent_hints: [Option<&str>; 4] = agents.map(|(_, _, status)| match status {
+    let agent_hints: [Option<&str>; 5] = agents.map(|(_, _, status)| match status {
         AgentStatus::NotFound => Some(s.agents_not_found),
         AgentStatus::OnByPlugin => Some(s.agents_by_plugin),
         _ => None,
@@ -292,6 +293,7 @@ pub(super) fn draw_lower_sections(
         switch_row_height(st, cw, agent_hints[1]),
         switch_row_height(st, cw, agent_hints[2]),
         switch_row_height(st, cw, agent_hints[3]),
+        switch_row_height(st, cw, agent_hints[4]),
         switch_row_height(st, cw, Some(s.agents_path_hint)),
     ];
     let ag_h = draw_card_frame(st, cx, *y, cw, &ag_rows, 0.0, false);
@@ -310,7 +312,7 @@ pub(super) fn draw_lower_sections(
     }
     draw_switch_row(
         st,
-        RectF::new(cx + 18.0, ay, cw - 36.0, ag_rows[4]),
+        RectF::new(cx + 18.0, ay, cw - 36.0, ag_rows[5]),
         s.agents_path,
         Some(s.agents_path_hint),
         on_path,

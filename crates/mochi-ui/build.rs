@@ -13,27 +13,72 @@ enum Cmd {
     EndOpen,
 }
 
-fn main() {
-    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let assets = manifest.join("assets");
-    let ico = assets
-        .join("mochi.ico")
-        .canonicalize()
-        .expect("locate mochi.ico");
+    let ico = assets.join("mochi.ico").canonicalize()?;
     println!("cargo:rerun-if-changed={}", ico.display());
 
     let icons_dir = assets.join("icons");
+    let lucide_dir = icons_dir.join("lucide");
+    let simple_dir = icons_dir.join("simple");
     println!("cargo:rerun-if-changed={}", icons_dir.display());
+    println!("cargo:rerun-if-changed={}", lucide_dir.display());
+    println!("cargo:rerun-if-changed={}", simple_dir.display());
 
     let mut icons: Vec<(String, bool, Vec<Cmd>)> = Vec::new();
-    collect_icons(&icons_dir.join("lucide"), "lucide", false, &mut icons);
-    collect_icons(&icons_dir.join("simple"), "simple", true, &mut icons);
+    collect_icons(&lucide_dir, "lucide", false, &mut icons)?;
+    collect_icons(&simple_dir, "simple", true, &mut icons)?;
     icons.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut code = String::with_capacity(64 * 1024);
+    // Pack all icon commands into one flat fixed-point bytecode buffer (8.8 signed fixed point:
+    // scale = 256 -> range [-128.0, 127.996], precision ~0.004 viewBox units).
+    // Cuts SVG .rdata from ~50 KB to ~12 KB with zero per-icon relocations.
+    let mut bytecode: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut entries: Vec<(String, bool, u32, u32)> = Vec::with_capacity(icons.len());
+    let push_coord = |buf: &mut Vec<u8>, v: f64, name: &str| {
+        let q = (v * 256.0).round();
+        assert!(
+            (-32768.0..=32767.0).contains(&q),
+            "SVG coordinate {v} out of i16 Q8.8 range in {name}"
+        );
+        buf.extend_from_slice(&(q as i16).to_le_bytes());
+    };
+    for (name, filled, cmds) in &icons {
+        let start = bytecode.len() as u32;
+        for cmd in cmds {
+            match *cmd {
+                Cmd::Close => bytecode.push(0),
+                Cmd::EndOpen => bytecode.push(1),
+                Cmd::MoveTo(x, y) => {
+                    bytecode.push(2);
+                    push_coord(&mut bytecode, x, name);
+                    push_coord(&mut bytecode, y, name);
+                }
+                Cmd::LineTo(x, y) => {
+                    bytecode.push(3);
+                    push_coord(&mut bytecode, x, name);
+                    push_coord(&mut bytecode, y, name);
+                }
+                Cmd::CubicTo(x1, y1, x2, y2, x, y) => {
+                    bytecode.push(4);
+                    push_coord(&mut bytecode, x1, name);
+                    push_coord(&mut bytecode, y1, name);
+                    push_coord(&mut bytecode, x2, name);
+                    push_coord(&mut bytecode, y2, name);
+                    push_coord(&mut bytecode, x, name);
+                    push_coord(&mut bytecode, y, name);
+                }
+            }
+        }
+        let len = (bytecode.len() as u32) - start;
+        entries.push((name.clone(), *filled, start, len));
+    }
+
+    let mut code = String::with_capacity(48 * 1024);
     let _ = writeln!(
         code,
-        "pub static MOCHI_ICO: &[u8] = include_bytes!({:?});",
+        "#[cfg(test)]\npub static MOCHI_ICO: &[u8] = include_bytes!({:?});",
         ico.to_string_lossy()
     );
     code.push_str(
@@ -51,40 +96,76 @@ pub enum SvgCmd {
 pub struct SvgIconDef {
     pub name: &'static str,
     pub filled: bool,
-    pub cmds: &'static [SvgCmd],
+    start: u32,
+    len: u32,
+}
+
+pub struct SvgCmdIter {
+    bytes: &'static [u8],
+    pos: usize,
+}
+
+impl SvgIconDef {
+    pub fn cmds(&self) -> SvgCmdIter {
+        let s = self.start as usize;
+        let e = s + (self.len as usize);
+        SvgCmdIter {
+            bytes: &SVG_BYTECODE[s..e],
+            pos: 0,
+        }
+    }
+}
+
+impl SvgCmdIter {
+    fn next_coord(&mut self) -> Option<f32> {
+        let b0 = *self.bytes.get(self.pos)?;
+        let b1 = *self.bytes.get(self.pos + 1)?;
+        self.pos += 2;
+        Some(f32::from(i16::from_le_bytes([b0, b1])) / 256.0)
+    }
+}
+
+impl Iterator for SvgCmdIter {
+    type Item = SvgCmd;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let op = *self.bytes.get(self.pos)?;
+        self.pos += 1;
+        match op {
+            0 => Some(SvgCmd::Close),
+            1 => Some(SvgCmd::EndOpen),
+            2 => Some(SvgCmd::MoveTo(self.next_coord()?, self.next_coord()?)),
+            3 => Some(SvgCmd::LineTo(self.next_coord()?, self.next_coord()?)),
+            4 => Some(SvgCmd::CubicTo(
+                self.next_coord()?,
+                self.next_coord()?,
+                self.next_coord()?,
+                self.next_coord()?,
+                self.next_coord()?,
+                self.next_coord()?,
+            )),
+            _ => None,
+        }
+    }
 }
 "#,
     );
 
-    for (idx, (name, _filled, cmds)) in icons.iter().enumerate() {
-        let _ = writeln!(code, "// {name}");
-        let _ = writeln!(code, "static ICON_CMDS_{idx}: &[SvgCmd] = &[");
-        for cmd in cmds {
-            match *cmd {
-                Cmd::MoveTo(x, y) => {
-                    let _ = writeln!(code, "    SvgCmd::MoveTo({x:.4}_f32, {y:.4}_f32),");
-                }
-                Cmd::LineTo(x, y) => {
-                    let _ = writeln!(code, "    SvgCmd::LineTo({x:.4}_f32, {y:.4}_f32),");
-                }
-                Cmd::CubicTo(x1, y1, x2, y2, x, y) => {
-                    let _ = writeln!(
-                        code,
-                        "    SvgCmd::CubicTo({x1:.4}_f32, {y1:.4}_f32, {x2:.4}_f32, {y2:.4}_f32, {x:.4}_f32, {y:.4}_f32),"
-                    );
-                }
-                Cmd::Close => code.push_str("    SvgCmd::Close,\n"),
-                Cmd::EndOpen => code.push_str("    SvgCmd::EndOpen,\n"),
-            }
+    code.push_str("static SVG_BYTECODE: &[u8] = &[\n");
+    for chunk in bytecode.chunks(24) {
+        code.push_str("    ");
+        for b in chunk {
+            let _ = write!(code, "{b},");
         }
-        code.push_str("];\n");
+        code.push('\n');
     }
+    code.push_str("];\n\n");
 
     code.push_str("pub static SVG_ICONS: &[SvgIconDef] = &[\n");
-    for (idx, (name, filled, _)) in icons.iter().enumerate() {
+    for (name, filled, start, len) in &entries {
         let _ = writeln!(
             code,
-            "    SvgIconDef {{ name: {name:?}, filled: {filled}, cmds: ICON_CMDS_{idx} }},"
+            "    SvgIconDef {{ name: {name:?}, filled: {filled}, start: {start}, len: {len} }},"
         );
     }
     code.push_str("];\n\n");
@@ -98,13 +179,19 @@ pub struct SvgIconDef {
 "#,
     );
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    fs::write(out_dir.join("assets_gen.rs"), code).expect("write assets_gen.rs");
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
+    fs::write(out_dir.join("assets_gen.rs"), code)?;
+    Ok(())
 }
 
-fn collect_icons(dir: &Path, prefix: &str, filled: bool, out: &mut Vec<(String, bool, Vec<Cmd>)>) {
+fn collect_icons(
+    dir: &Path,
+    prefix: &str,
+    filled: bool,
+    out: &mut Vec<(String, bool, Vec<Cmd>)>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return Ok(());
     };
     let mut paths: Vec<PathBuf> = entries
         .filter_map(Result::ok)
@@ -117,8 +204,8 @@ fn collect_icons(dir: &Path, prefix: &str, filled: bool, out: &mut Vec<(String, 
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .expect("valid svg filename");
-        let svg = fs::read_to_string(&path).expect("read svg");
+            .ok_or_else(|| format!("invalid svg filename: {}", path.display()))?;
+        let svg = fs::read_to_string(&path)?;
         let cmds = parse_svg(&svg, stem);
         assert!(
             !cmds.is_empty(),
@@ -127,6 +214,7 @@ fn collect_icons(dir: &Path, prefix: &str, filled: bool, out: &mut Vec<(String, 
         );
         out.push((format!("{prefix}:{stem}"), filled, cmds));
     }
+    Ok(())
 }
 
 fn parse_svg(svg: &str, name: &str) -> Vec<Cmd> {

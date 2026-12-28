@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -22,11 +22,12 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconFromResourceEx, CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HICON,
-    IDC_ARROW, LR_DEFAULTCOLOR, LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-    PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassExW, SW_SHOWNOACTIVATE,
-    SetTimer, ShowWindow, TranslateMessage, WM_APP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HICON, IDC_ARROW, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LWA_ALPHA, LoadCursorW, LoadImageW, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
+    RegisterClassExW, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, SetTimer, ShowWindow,
+    TranslateMessage, WM_APP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::PCWSTR;
 
@@ -36,9 +37,7 @@ use mochi_winrt::clipboard::read_clipboard_payload;
 use mochi_winrt::lyrics::Lyrics;
 use mochi_winrt::mochi_system::telemetry::SystemSnapshot;
 use mochi_winrt::monitors::{DisplayInfo, Monitors};
-use mochi_winrt::native::{
-    Autostart, logical_cpu_count, process_cpu_time_us, to_wide, trim_working_set,
-};
+use mochi_winrt::native::{Autostart, logical_cpu_count, process_cpu_time_us, to_wide};
 use mochi_winrt::notifications::NotificationEvent;
 use mochi_winrt::paths::HudMessage;
 use mochi_winrt::pipe::ActivityPipe;
@@ -54,7 +53,6 @@ use crate::d2d::{D2dFactories, D2dSurface};
 use crate::render::{HitMap, HitMapOrigin};
 use crate::settings_win::open_settings_window;
 use crate::state::{FramePacing, NotchApp};
-use crate::theme::MOCHI_ICO;
 
 use drop_target::MochiDropTarget;
 use present::{render_and_present, sync_click_through, sync_drag_approach};
@@ -119,6 +117,10 @@ pub(super) enum BgEvent {
     SystemNotification(NotificationEvent),
     SystemAction(SystemActionEvent),
     SystemSnapshot(SystemSnapshot),
+    AgentSetupChecked {
+        copilot_on: bool,
+        initialized_now: bool,
+    },
 }
 
 pub(super) struct PerfBench {
@@ -186,6 +188,7 @@ pub(super) struct WindowHost {
     pub last_hover_cursor: Option<(i32, i32)>,
     pub last_hover_btn_down: bool,
     pub last_hover_near: bool,
+    pub last_cursor_move_at: Instant,
     pub last_monitor_setting: Option<String>,
     pub rendering: bool,
     pub was_visible: bool,
@@ -196,10 +199,8 @@ pub(super) struct WindowHost {
     pub last_lyrics_req: Option<String>,
     pub bench_done_at: Option<Instant>,
     pub perf_bench: Option<PerfBench>,
-    pub startup_trimmed: bool,
-    pub was_animating: bool,
-    pub last_trim_at: Instant,
     pub _pipe: Option<ActivityPipe>,
+    pub _watchers: Vec<mochi_winrt::raii::WatcherHandle>,
 }
 
 struct OleGuard(bool);
@@ -256,9 +257,6 @@ pub fn run_desktop(opts: LaunchOptions) -> i32 {
     let initial_monitor_setting = app.store.data.settings.monitor.clone();
     let pw = (app.window_w * scale).round() as i32;
     let ph = (app.window_h * scale).round() as i32;
-    let Ok(surface) = D2dSurface::new(&factories, pw, ph, scale) else {
-        return 1;
-    };
 
     let (bg_tx, bg_rx) = mpsc::sync_channel::<BgEvent>(256);
     let app_rc = Rc::new(RefCell::new(app));
@@ -281,32 +279,82 @@ pub fn run_desktop(opts: LaunchOptions) -> i32 {
     }
 
     let title = to_wide("Mochi");
-    let ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     let x = disp.x + (disp.width - pw) / 2;
     let y = disp.y;
 
-    // SAFETY: Creating layered topmost tool window.
-    let hwnd = unsafe {
-        CreateWindowExW(
-            ex_style,
-            PCWSTR(class_name.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            WS_POPUP,
-            x,
-            y,
-            pw,
-            ph,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        )
-    };
-    let Ok(hwnd) = hwnd else {
-        return 1;
+    let create_notch_hwnd = |extra_ex: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE| {
+        let ex_style = extra_ex | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        // SAFETY: Creating topmost non-activating popup window for the notch overlay.
+        unsafe {
+            CreateWindowExW(
+                ex_style,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                x,
+                y,
+                pw,
+                ph,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+        }
     };
 
-    let tray_icon = load_ico_from_bytes(MOCHI_ICO, 32);
+    // Prefer hardware Direct2D (`ID2D1DeviceContext` on D3D11) + DirectComposition
+    // (`WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED`) to eliminate CPU rasterization and
+    // `UpdateLayeredWindow` staging copies while keeping cross-process `WS_EX_TRANSPARENT`
+    // click-through working on Windows 10/11 (without `WS_EX_LAYERED`, Windows ignores
+    // `WS_EX_TRANSPARENT` across processes, turning the shadow padding around the notch
+    // into an invisible wall). Fall back cleanly to `WS_EX_LAYERED` + software DC if unavailable.
+    let (hwnd, surface) = match create_notch_hwnd(WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED) {
+        Ok(dcomp_hwnd) => {
+            // SAFETY: Setting `LWA_ALPHA = 255` on a `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED`
+            // window keeps per-pixel premultiplied alpha from the DirectComposition swapchain
+            // intact while ensuring full visibility across Windows 10 2004+ and Windows 11.
+            unsafe {
+                let _ = SetLayeredWindowAttributes(dcomp_hwnd, COLORREF(0), 255, LWA_ALPHA);
+            }
+            match D2dSurface::new_composition(&factories, dcomp_hwnd, pw, ph, scale) {
+                Ok(surf) => (dcomp_hwnd, surf),
+                Err(_) => {
+                    // SAFETY: Releasing DirectComposition window before creating layered fallback window.
+                    unsafe {
+                        let _ = DestroyWindow(dcomp_hwnd);
+                    }
+                    let Ok(layered_hwnd) = create_notch_hwnd(WS_EX_LAYERED) else {
+                        return 1;
+                    };
+                    let Ok(surf) = D2dSurface::new(&factories, pw, ph, scale) else {
+                        // SAFETY: Destroying window on surface creation failure.
+                        unsafe {
+                            let _ = DestroyWindow(layered_hwnd);
+                        }
+                        return 1;
+                    };
+                    (layered_hwnd, surf)
+                }
+            }
+        }
+        Err(_) => {
+            let Ok(layered_hwnd) = create_notch_hwnd(WS_EX_LAYERED) else {
+                return 1;
+            };
+            let Ok(surf) = D2dSurface::new(&factories, pw, ph, scale) else {
+                // SAFETY: Destroying window on surface creation failure.
+                unsafe {
+                    let _ = DestroyWindow(layered_hwnd);
+                }
+                return 1;
+            };
+            (layered_hwnd, surf)
+        }
+    };
+    mochi_winrt::paths::Log::info("render", surface.backend_label());
+
+    let tray_icon = load_app_icon(32);
     let mut host = WindowHost {
         hwnd,
         app: Rc::clone(&app_rc),
@@ -333,6 +381,9 @@ pub fn run_desktop(opts: LaunchOptions) -> i32 {
         last_hover_cursor: None,
         last_hover_btn_down: false,
         last_hover_near: false,
+        last_cursor_move_at: Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or_else(Instant::now),
         last_monitor_setting: initial_monitor_setting,
         rendering: false,
         was_visible: true,
@@ -343,10 +394,8 @@ pub fn run_desktop(opts: LaunchOptions) -> i32 {
         last_lyrics_req: None,
         bench_done_at: None,
         perf_bench: PerfBench::new(opts.bench.as_deref()),
-        startup_trimmed: false,
-        was_animating: false,
-        last_trim_at: Instant::now(),
         _pipe: None,
+        _watchers: Vec::new(),
     };
 
     // Start background services unless running isolated bench
@@ -490,7 +539,8 @@ pub fn run_desktop(opts: LaunchOptions) -> i32 {
                         DispatchMessageW(&msg);
                     }
                 }
-                // Lock cleanly to DWM vblank, capping non-bench transitions at ~60 FPS on high-Hz monitors.
+                // Lock cleanly to DWM vblank without halving 100-120 Hz monitors;
+                // cap ultra-high-Hz displays (240 Hz+) around ~120 Hz.
                 let dwm_start = Instant::now();
                 // SAFETY: DwmFlush waits for next DWM composition vblank.
                 let dwm_ok = unsafe { DwmFlush() }.is_ok();
@@ -505,7 +555,7 @@ pub fn run_desktop(opts: LaunchOptions) -> i32 {
                 } else {
                     fast_dwm_count = 0;
                 }
-                if !recording_bench && last_frame.elapsed() < Duration::from_millis(13) {
+                if !recording_bench && last_frame.elapsed() < Duration::from_millis(7) {
                     continue;
                 }
             }
@@ -603,29 +653,15 @@ pub fn run_desktop(opts: LaunchOptions) -> i32 {
                 app.poll_periodic(Some(&host_ref.factories));
             }
             let work_start = Instant::now();
-            let (should_render, animating_now, expanded_now) =
-                if let Ok(mut app) = host_ref.app.try_borrow_mut() {
-                    app.step_animations(dt);
-                    (
-                        app.dirty || app.frame_timings.recording,
-                        app.animating,
-                        app.expanded,
-                    )
-                } else {
-                    (false, false, false)
-                };
+            let should_render = if let Ok(mut app) = host_ref.app.try_borrow_mut() {
+                app.step_animations(dt);
+                app.dirty || app.frame_timings.recording
+            } else {
+                false
+            };
             if should_render {
                 render_and_present(&mut host_ref);
             }
-            if host_ref.was_animating
-                && !animating_now
-                && !expanded_now
-                && host_ref.last_trim_at.elapsed() >= Duration::from_secs(10)
-            {
-                host_ref.last_trim_at = Instant::now();
-                trim_working_set();
-            }
-            host_ref.was_animating = animating_now;
             let work_ms = work_start.elapsed().as_secs_f64() * 1000.0;
             let done = if let Ok(mut app) = host_ref.app.try_borrow_mut() {
                 app.frame_timings.record_frame(work_ms);
@@ -725,7 +761,29 @@ fn tick_perf_bench(host: &mut WindowHost) -> bool {
     true
 }
 
+/// Loads Mochi's application icon from the executable's embedded PE `.rsrc` resource (ID 1).
+pub(crate) fn load_app_icon(target_size: i32) -> HICON {
+    // SAFETY: Loading icon resource ID 1 from the current executable module (`mochi_icon.res`).
+    unsafe {
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            return HICON::default();
+        };
+        LoadImageW(
+            Some(hinst.into()),
+            PCWSTR(std::ptr::without_provenance(1)),
+            IMAGE_ICON,
+            target_size,
+            target_size,
+            LR_DEFAULTCOLOR,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn load_ico_from_bytes(ico: &[u8], target_size: u32) -> HICON {
+    use windows::Win32::UI::WindowsAndMessaging::CreateIconFromResourceEx;
     if ico.len() < 22 {
         return HICON::default();
     }

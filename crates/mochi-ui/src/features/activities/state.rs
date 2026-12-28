@@ -325,6 +325,7 @@ impl NotchApp {
             "cursor" => "mark:cursor",
             "codex" => "mark:codex",
             "copilot" => "mark:copilot",
+            "antigravity" => "mark:antigravity",
             _ => "\u{E945}",
         }
         .to_string();
@@ -377,7 +378,9 @@ impl NotchApp {
             notice.warning = warning;
             notice.duration_ms = if important { 4500 } else { 2500 };
             notice.important = important;
-            notice.celebrate = state == "Done" && act.icon.eq_ignore_ascii_case("copilot");
+            notice.celebrate = state == "Done"
+                && (act.icon.eq_ignore_ascii_case("copilot")
+                    || act.icon.eq_ignore_ascii_case("antigravity"));
             notice.kind = HudKind::Activity;
             notice.tag = Some(id);
             notice.badge = badge;

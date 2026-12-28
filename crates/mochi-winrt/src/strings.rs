@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
@@ -47,10 +47,13 @@ impl From<Language> for LiveLanguage {
 
 impl Language {
     pub fn detect_windows() -> Self {
-        // SAFETY: GetUserDefaultUILanguage takes no pointers and returns a LANGID.
-        let lang_id = unsafe { GetUserDefaultUILanguage() };
-        let primary = lang_id & 0x03FF;
-        if primary == 0x21 { Self::Id } else { Self::En }
+        static DETECTED: OnceLock<Language> = OnceLock::new();
+        *DETECTED.get_or_init(|| {
+            // SAFETY: GetUserDefaultUILanguage takes no pointers and returns a LANGID.
+            let lang_id = unsafe { GetUserDefaultUILanguage() };
+            let primary = lang_id & 0x03FF;
+            if primary == 0x21 { Self::Id } else { Self::En }
+        })
     }
 
     pub fn resolve(choice: Option<&str>) -> Self {

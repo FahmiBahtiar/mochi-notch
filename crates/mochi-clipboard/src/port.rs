@@ -12,20 +12,40 @@ pub enum ClipboardKind {
 }
 
 pub fn make_text_clipboard_meta(text: &str) -> (String, String, String) {
-    let first_line = text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or_else(|| text.trim());
-    let title: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
-    let chars = text.chars().count();
-    let lines = text.lines().count().max(1);
+    let mut first_line: Option<&str> = None;
+    let mut lines = 0usize;
+    for line in text.lines() {
+        lines += 1;
+        if first_line.is_none() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                first_line = Some(trimmed);
+            }
+        }
+    }
+    let first_line = first_line.unwrap_or_else(|| text.trim());
+    let mut title = String::with_capacity(first_line.len());
+    for word in first_line.split_whitespace() {
+        if !title.is_empty() {
+            title.push(' ');
+        }
+        title.push_str(word);
+    }
+    let mut chars = 0usize;
+    let mut preview_end = text.len();
+    for (byte_idx, _) in text.char_indices() {
+        if chars == 4000 {
+            preview_end = byte_idx;
+        }
+        chars += 1;
+    }
+    let lines = lines.max(1);
     let subtitle = if lines > 1 {
         format!("{lines} lines · {chars} chars")
     } else {
         format!("{chars} chars")
     };
-    let preview: String = text.chars().take(4000).collect();
+    let preview = text[..preview_end].to_string();
     (title, subtitle, preview)
 }
 
@@ -56,17 +76,7 @@ pub fn make_files_clipboard_meta(paths: &[String]) -> (String, String, String) {
 }
 
 pub fn sort_pinned_first<T>(items: &mut Vec<T>, is_pinned: impl Fn(&T) -> bool, max_len: usize) {
-    let mut pinned = Vec::new();
-    let mut unpinned = Vec::new();
-    for item in items.drain(..) {
-        if is_pinned(&item) {
-            pinned.push(item);
-        } else {
-            unpinned.push(item);
-        }
-    }
-    items.extend(pinned);
-    items.extend(unpinned);
+    items.sort_by_key(|item| !is_pinned(item));
     items.truncate(max_len);
 }
 

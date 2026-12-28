@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, GetDIBits, GetObjectW,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, GetDIBits,
+    GetObjectW,
 };
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
@@ -614,6 +614,8 @@ fn hicon_to_bgra(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Optio
     }
     let color_bmp = icon_info.hbmColor;
     let mask_bmp = icon_info.hbmMask;
+    let _color_guard = crate::raii::GdiObjGuard(color_bmp.into());
+    let _mask_guard = crate::raii::GdiObjGuard(mask_bmp.into());
     let mut bm = BITMAP::default();
     let target_bmp = if !color_bmp.is_invalid() {
         color_bmp
@@ -629,15 +631,6 @@ fn hicon_to_bgra(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Optio
         )
     };
     if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 || bm.bmWidth > 1024 || bm.bmHeight > 1024 {
-        // SAFETY: Bitmaps from `GetIconInfo` must be deleted.
-        unsafe {
-            if !color_bmp.is_invalid() {
-                let _ = DeleteObject(color_bmp.into());
-            }
-            if !mask_bmp.is_invalid() {
-                let _ = DeleteObject(mask_bmp.into());
-            }
-        }
         return None;
     }
     let w = bm.bmWidth as u32;
@@ -660,11 +653,14 @@ fn hicon_to_bgra(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Optio
     };
     let mut pixels = vec![0u8; buf_len];
     // SAFETY: `CreateCompatibleDC(None)` creates a screen-compatible memory DC.
-    let hdc = unsafe { CreateCompatibleDC(None) };
+    let hdc = crate::raii::DcGuard(unsafe { CreateCompatibleDC(None) });
+    if hdc.raw().is_invalid() {
+        return None;
+    }
     // SAFETY: `hdc`, `target_bmp`, `pixels`, and `bmi` are valid.
     let lines = unsafe {
         GetDIBits(
-            hdc,
+            hdc.raw(),
             target_bmp,
             0,
             h,
@@ -673,16 +669,9 @@ fn hicon_to_bgra(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Optio
             DIB_RGB_COLORS,
         )
     };
-    // SAFETY: Clean up GDI handles.
-    unsafe {
-        let _ = DeleteDC(hdc);
-        if !color_bmp.is_invalid() {
-            let _ = DeleteObject(color_bmp.into());
-        }
-        if !mask_bmp.is_invalid() {
-            let _ = DeleteObject(mask_bmp.into());
-        }
-    }
+    drop(hdc);
+    drop(_color_guard);
+    drop(_mask_guard);
     if lines == 0 {
         return None;
     }

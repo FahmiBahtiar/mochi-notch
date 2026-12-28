@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::{
     D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES, D2D1CreateFactory, ID2D1Factory,
-    ID2D1Geometry, ID2D1PathGeometry, ID2D1StrokeStyle,
+    ID2D1Factory1, ID2D1Geometry, ID2D1PathGeometry, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
@@ -13,7 +13,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows_core::{BOOL, PCWSTR};
+use windows_core::{BOOL, Interface, PCWSTR};
 
 use mochi_winrt::native::to_wide;
 
@@ -23,6 +23,7 @@ use super::text::{FormatKey, LayoutCache};
 
 pub struct D2dFactories {
     pub d2d: ID2D1Factory,
+    pub d2d1: ID2D1Factory1,
     pub dwrite: IDWriteFactory,
     pub(super) wic: IWICImagingFactory,
     pub round_stroke: ID2D1StrokeStyle,
@@ -56,9 +57,10 @@ fn has_font_family(col: Option<&IDWriteFontCollection>, name: &str) -> bool {
 
 impl D2dFactories {
     pub fn new() -> windows_core::Result<Self> {
-        // SAFETY: D2D1CreateFactory creates a single-threaded Direct2D factory.
-        let d2d: ID2D1Factory =
+        // SAFETY: D2D1CreateFactory creates a single-threaded Direct2D 1.1 factory.
+        let d2d1: ID2D1Factory1 =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        let d2d: ID2D1Factory = d2d1.cast()?;
         // SAFETY: DWriteCreateFactory creates a shared DirectWrite factory.
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         // SAFETY: CoCreateInstance creates the standard WIC imaging factory.
@@ -121,6 +123,7 @@ impl D2dFactories {
 
         Ok(Self {
             d2d,
+            d2d1,
             dwrite,
             wic,
             round_stroke,

@@ -15,7 +15,7 @@ use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BC
 
 use crate::error::GoogleError;
 use crate::http::{HttpResponse, http_request, open_url, url_encode};
-use crate::paths::{AppPaths, SecretFile};
+use crate::paths::{AppPaths, SecretFile, scrub_bytes, scrub_string};
 use crate::strings::Language;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,9 +26,21 @@ pub struct GoogleCredential {
     pub scopes: Option<Vec<String>>,
 }
 
+impl Drop for GoogleCredential {
+    fn drop(&mut self) {
+        scrub_string(&mut self.refresh_token);
+    }
+}
+
 pub struct GoogleClient {
     pub id: String,
     pub secret: String,
+}
+
+impl Drop for GoogleClient {
+    fn drop(&mut self) {
+        scrub_string(&mut self.secret);
+    }
 }
 
 impl GoogleClient {
@@ -128,14 +140,22 @@ pub struct OAuthSession {
     redirect: String,
 }
 
+impl Drop for OAuthSession {
+    fn drop(&mut self) {
+        scrub_string(&mut self.client_secret);
+        scrub_string(&mut self.verifier);
+        scrub_string(&mut self.state);
+    }
+}
+
 impl OAuthSession {
     pub fn wait_and_exchange(
         self,
         cancel: Arc<AtomicBool>,
         lang: Language,
     ) -> Result<Value, GoogleError> {
-        let code = wait_for_oauth_code(&self.listener, &self.state, &cancel, lang)?;
-        let form = format!(
+        let mut code = wait_for_oauth_code(&self.listener, &self.state, &cancel, lang)?;
+        let mut form = format!(
             "client_id={}&client_secret={}&code={}&code_verifier={}&grant_type=authorization_code&redirect_uri={}",
             url_encode(&self.client_id),
             url_encode(&self.client_secret),
@@ -143,14 +163,19 @@ impl OAuthSession {
             url_encode(&self.verifier),
             url_encode(&self.redirect),
         );
-        let resp = http_request(
+        scrub_string(&mut code);
+        let resp_res = http_request(
             "POST",
             "https://oauth2.googleapis.com/token",
             &[("Content-Type", "application/x-www-form-urlencoded")],
             Some(form.as_bytes()),
             20_000,
-        )?;
-        let doc: Value = serde_json::from_str(&resp.body)?;
+        );
+        scrub_string(&mut form);
+        let mut resp = resp_res?;
+        let parsed = serde_json::from_str::<Value>(&resp.body);
+        scrub_string(&mut resp.body);
+        let doc = parsed?;
         if !(200..300).contains(&resp.status) {
             let err = doc.get("error").and_then(Value::as_str).unwrap_or("error");
             return Err(GoogleError::Message(err.to_string()));
@@ -165,6 +190,14 @@ pub struct GoogleAuth {
     pub access_expires_utc: Option<DateTime<Utc>>,
     pub needs_reconnect: bool,
     client: Option<GoogleClient>,
+}
+
+impl Drop for GoogleAuth {
+    fn drop(&mut self) {
+        if let Some(ref mut tok) = self.access_token {
+            scrub_string(tok);
+        }
+    }
 }
 
 impl GoogleAuth {
@@ -222,8 +255,8 @@ impl GoogleAuth {
         let port = listener.local_addr()?.port();
         let redirect = format!("http://127.0.0.1:{port}");
 
-        let verifier = new_pkce_verifier();
-        let state = new_pkce_verifier();
+        let verifier = new_pkce_verifier()?;
+        let state = new_pkce_verifier()?;
         let challenge = mochi_calendar::port::pkce_challenge(&verifier);
         let mut scopes = vec!["openid", "email"];
         scopes.extend_from_slice(wanted);
@@ -293,7 +326,13 @@ impl GoogleAuth {
     }
 
     pub fn sign_out_local(&mut self) -> Option<String> {
-        let token = self.credential.take().map(|c| c.refresh_token);
+        let token = self
+            .credential
+            .take()
+            .map(|mut c| std::mem::take(&mut c.refresh_token));
+        if let Some(ref mut tok) = self.access_token {
+            scrub_string(tok);
+        }
         self.access_token = None;
         self.access_expires_utc = None;
         self.needs_reconnect = false;
@@ -302,7 +341,7 @@ impl GoogleAuth {
     }
 
     pub fn revoke_refresh_token(token: &str) {
-        let form = format!("token={}", url_encode(token));
+        let mut form = format!("token={}", url_encode(token));
         let _ = http_request(
             "POST",
             "https://oauth2.googleapis.com/revoke",
@@ -310,15 +349,20 @@ impl GoogleAuth {
             Some(form.as_bytes()),
             10_000,
         );
+        scrub_string(&mut form);
     }
 
     pub fn sign_out(&mut self) {
-        if let Some(token) = self.sign_out_local() {
+        if let Some(mut token) = self.sign_out_local() {
             Self::revoke_refresh_token(&token);
+            scrub_string(&mut token);
         }
     }
 
     fn set_access_token(&mut self, doc: &Value) {
+        if let Some(ref mut prev) = self.access_token {
+            scrub_string(prev);
+        }
         self.access_token = doc
             .get("access_token")
             .and_then(Value::as_str)
@@ -334,7 +378,7 @@ impl GoogleAuth {
         auth: &Mutex<Self>,
         force_refresh: bool,
     ) -> Result<String, GoogleError> {
-        let (client_id, client_secret, refresh_token) = {
+        let (client_id, mut client_secret, mut refresh_token) = {
             let guard = auth.lock().map_err(|_| GoogleError::LockPoisoned)?;
             if !force_refresh
                 && let (Some(tok), Some(exp)) = (&guard.access_token, guard.access_expires_utc)
@@ -360,22 +404,44 @@ impl GoogleAuth {
             )
         };
 
-        let form = format!(
+        let mut form = format!(
             "client_id={}&client_secret={}&refresh_token={}&grant_type=refresh_token",
             url_encode(&client_id),
             url_encode(&client_secret),
             url_encode(&refresh_token),
         );
-        let resp = http_request(
+        scrub_string(&mut client_secret);
+        let resp_res = http_request(
             "POST",
             "https://oauth2.googleapis.com/token",
             &[("Content-Type", "application/x-www-form-urlencoded")],
             Some(form.as_bytes()),
             20_000,
-        )?;
-        let doc: Value = serde_json::from_str(&resp.body)?;
-        let mut guard = auth.lock().map_err(|_| GoogleError::LockPoisoned)?;
-        guard.apply_refreshed_token_if_matching(&refresh_token, resp.status, &doc)
+        );
+        scrub_string(&mut form);
+        let mut resp = match resp_res {
+            Ok(r) => r,
+            Err(e) => {
+                scrub_string(&mut refresh_token);
+                return Err(e.into());
+            }
+        };
+        let parsed = serde_json::from_str::<Value>(&resp.body);
+        scrub_string(&mut resp.body);
+        let mut doc = match parsed {
+            Ok(d) => d,
+            Err(e) => {
+                scrub_string(&mut refresh_token);
+                return Err(e.into());
+            }
+        };
+        let out = {
+            let mut guard = auth.lock().map_err(|_| GoogleError::LockPoisoned)?;
+            guard.apply_refreshed_token_if_matching(&refresh_token, resp.status, &doc)
+        };
+        scrub_string(&mut refresh_token);
+        scrub_json_value(&mut doc);
+        out
     }
 
     fn apply_refreshed_token_if_matching(
@@ -396,6 +462,9 @@ impl GoogleAuth {
             let err = doc.get("error").and_then(Value::as_str).unwrap_or("");
             if err == "invalid_grant" {
                 self.needs_reconnect = true;
+                if let Some(ref mut prev) = self.access_token {
+                    scrub_string(prev);
+                }
                 self.access_token = None;
             }
             return Err(GoogleError::Message(err.to_string()));
@@ -413,13 +482,18 @@ impl GoogleAuth {
         json_body: Option<&str>,
     ) -> Result<HttpResponse, GoogleError> {
         for attempt in 0..2 {
-            let token = Self::get_access_token_shared(auth, attempt > 0)?;
-            let auth_hdr = format!("Bearer {token}");
-            let mut headers = vec![("Authorization", auth_hdr.as_str())];
-            if json_body.is_some() {
-                headers.push(("Content-Type", "application/json"));
-            }
-            let resp = http_request(method, url, &headers, json_body.map(str::as_bytes), 20_000)?;
+            let mut token = Self::get_access_token_shared(auth, attempt > 0)?;
+            let mut auth_hdr = format!("Bearer {token}");
+            scrub_string(&mut token);
+            let resp = {
+                let mut headers = vec![("Authorization", auth_hdr.as_str())];
+                if json_body.is_some() {
+                    headers.push(("Content-Type", "application/json"));
+                }
+                http_request(method, url, &headers, json_body.map(str::as_bytes), 20_000)
+            };
+            scrub_string(&mut auth_hdr);
+            let resp = resp?;
             if resp.status == 401 && attempt == 0 {
                 continue;
             }
@@ -435,13 +509,36 @@ impl Default for GoogleAuth {
     }
 }
 
-fn new_pkce_verifier() -> String {
-    let mut bytes = [0u8; 32];
-    // SAFETY: `bytes` is a valid 32-byte mutable buffer.
-    unsafe {
-        let _ = BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+fn scrub_json_value(v: &mut Value) {
+    match v {
+        Value::String(s) => scrub_string(s),
+        Value::Array(arr) => {
+            for item in arr {
+                scrub_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for (_, val) in map.iter_mut() {
+                scrub_json_value(val);
+            }
+        }
+        _ => {}
     }
-    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn new_pkce_verifier() -> Result<String, GoogleError> {
+    let mut bytes = [0u8; 32];
+    // SAFETY: `bytes` is a valid 32-byte mutable buffer; NTSTATUS is verified before using randomness.
+    let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    if status.is_err() {
+        scrub_bytes(&mut bytes);
+        return Err(GoogleError::Message(
+            "OS cryptographic RNG failed".to_string(),
+        ));
+    }
+    let encoded = URL_SAFE_NO_PAD.encode(bytes);
+    scrub_bytes(&mut bytes);
+    Ok(encoded)
 }
 
 fn wait_for_oauth_code(
@@ -514,7 +611,7 @@ fn wait_for_oauth_code(
                 ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(150));
             }
             Err(e) => return Err(GoogleError::Io(e)),
         }

@@ -177,6 +177,10 @@ impl<K, V: Clone> LruCache<K, V> {
         self.entries.push((key, val));
     }
 
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
@@ -207,10 +211,12 @@ mod tests {
         assert!(surf.active_layers.is_empty());
 
         let stops = [(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)];
+        let stops_alt = [(0.0, 0.0), (1.0, 1.0)];
         let m1 = surf.create_linear_mask(0.0, 0.0, 0.0, 64.0, &stops);
         let m1_hit = surf.create_linear_mask(0.0, 0.0, 0.0, 64.0, &stops);
         let m2 = surf.create_linear_mask(0.0, 10.0, 0.0, 74.0, &stops);
-        assert!(m1.is_some() && m1_hit.is_some() && m2.is_some());
+        let m3 = surf.create_linear_mask(0.0, 0.0, 0.0, 64.0, &stops_alt);
+        assert!(m1.is_some() && m1_hit.is_some() && m2.is_some() && m3.is_some());
         assert_eq!(surf.linear_mask_cache.borrow().len(), 2);
 
         for i in 0..24 {
@@ -312,5 +318,112 @@ mod tests {
             );
         }
         surf.end_draw();
+
+        let png_path =
+            std::env::temp_dir().join(format!("mochi-wic-png-test-{}.png", std::process::id()));
+        surf.save_trimmed_png(&png_path)
+            .expect("save trimmed png via WIC");
+        let bytes = std::fs::read(&png_path).expect("read png output");
+        let _ = std::fs::remove_file(&png_path);
+        assert!(bytes.len() > 32 && bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn gpu_directcomposition_surface_renders_resizes_and_recovers() {
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA,
+            SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+        };
+        use windows_core::PCWSTR;
+
+        // SAFETY: Initializing COM STA for D2D/WIC/DComp in unit test.
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+        }
+        let factories = D2dFactories::new().expect("D2D factories");
+        let class_w = mochi_winrt::native::to_wide("STATIC");
+        let title_w = mochi_winrt::native::to_wide("MochiDCompTest");
+        // SAFETY: Creating a hidden offscreen popup window matching production DirectComposition
+        // flags (`WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED`) for verification.
+        let hwnd = unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let h = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(class_w.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                WS_POPUP,
+                -4000,
+                -4000,
+                320,
+                96,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .expect("create hidden test window");
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+            h
+        };
+
+        let mut surf = D2dSurface::new_composition(&factories, hwnd, 320, 96, 1.5)
+            .expect("D3D11 + Direct2D DeviceContext + DirectComposition surface");
+        assert!(surf.is_gpu_composition());
+
+        // Verify toggling `WS_EX_TRANSPARENT` preserves `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED`
+        // required for cross-process click-through while continuing to present cleanly.
+        // SAFETY: Updating extended window style on the test-owned offscreen window.
+        unsafe {
+            let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cur | (WS_EX_TRANSPARENT.0 as isize));
+            let ct = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            assert_ne!(ct & WS_EX_NOREDIRECTIONBITMAP.0, 0);
+            assert_ne!(ct & WS_EX_LAYERED.0, 0);
+            assert_ne!(ct & WS_EX_TRANSPARENT.0, 0);
+        }
+
+        // Render compact frame, expand beyond initial swapchain capacity, then shrink back.
+        assert!(surf.begin_draw());
+        surf.fill_rounded_rect(
+            RectF::new(8.0, 4.0, 180.0, 42.0),
+            16.0,
+            crate::theme::BEZEL_BLACK,
+        );
+        assert!(surf.end_draw_and_present(hwnd, -4000, -4000));
+
+        // SAFETY: Clearing `WS_EX_TRANSPARENT` returns to interactive capture without losing `WS_EX_LAYERED`.
+        unsafe {
+            let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cur & !(WS_EX_TRANSPARENT.0 as isize));
+            let cap = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            assert_ne!(cap & WS_EX_NOREDIRECTIONBITMAP.0, 0);
+            assert_ne!(cap & WS_EX_LAYERED.0, 0);
+            assert_eq!(cap & WS_EX_TRANSPARENT.0, 0);
+        }
+
+        surf.ensure_size(720, 420, 1.5);
+        assert!(surf.begin_draw());
+        surf.draw_soft_shadow(RectF::new(20.0, 10.0, 400.0, 200.0), 16.0, 6.0, 0.5);
+        assert!(surf.end_draw_and_present(hwnd, -4000, -4000));
+
+        // Shrink back on settled compact and exercise device-lost recovery path.
+        surf.shrink_to_fit(240, 64);
+        assert!(surf.begin_draw());
+        assert!(surf.end_draw_and_present(hwnd, -4000, -4000));
+        assert!(surf.recover_composition_for_test());
+        assert!(surf.begin_draw());
+        assert!(surf.end_draw_and_present(hwnd, -4000, -4000));
+
+        drop(surf);
+        // SAFETY: Destroying temporary hidden test window.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

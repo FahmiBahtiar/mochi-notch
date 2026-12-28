@@ -33,6 +33,8 @@ pub(super) fn draw_settings(st: &mut SettingsState, w: f32, h: f32) {
 
     // Top Bar (y = 0 .. 56): Brand + Top Pill Navigation Bar
     let top_h = 56.0_f32;
+    st.view_top = top_h;
+    st.view_bottom = h;
     draw_top_bar(st, s, w, top_h);
 
     // Scrollable Content Area (x = 24 .. w - 24, y = top_h .. h)
@@ -563,6 +565,8 @@ mod tests {
             hwnd: HWND::default(),
             scroll_y: 0.0,
             max_scroll: 0.0,
+            view_top: 56.0,
+            view_bottom: 780.0,
             show_welcome: true,
             active_section: 0,
             section_ys: Vec::new(),
@@ -581,6 +585,7 @@ mod tests {
                 claude: AgentStatus::Off,
                 cursor: AgentStatus::Off,
                 codex: AgentStatus::Off,
+                antigravity: AgentStatus::Off,
                 on_path: false,
             },
             cached_autostart: false,

@@ -132,17 +132,23 @@ impl LyricsService {
                 .name("mochi-lyrics-prune".to_string())
                 .spawn(move || {
                     if let Ok(entries) = fs::read_dir(&dir) {
-                        let mut files: Vec<(SystemTime, PathBuf)> = entries
+                        let paths: Vec<PathBuf> = entries
                             .flatten()
-                            .filter(|e| e.path().extension().is_some_and(|x| x == "lrc"))
-                            .filter_map(|e| {
-                                let m = e.metadata().ok()?.modified().ok()?;
-                                Some((m, e.path()))
-                            })
+                            .map(|e| e.path())
+                            .filter(|p| p.extension().is_some_and(|x| x == "lrc"))
                             .collect();
-                        files.sort_by_key(|a| std::cmp::Reverse(a.0));
-                        for (_, old) in files.into_iter().skip(2000) {
-                            let _ = fs::remove_file(old);
+                        if paths.len() > 2000 {
+                            let mut files: Vec<(SystemTime, PathBuf)> = paths
+                                .into_iter()
+                                .filter_map(|p| {
+                                    let m = fs::metadata(&p).ok()?.modified().ok()?;
+                                    Some((m, p))
+                                })
+                                .collect();
+                            files.sort_by_key(|a| std::cmp::Reverse(a.0));
+                            for (_, old) in files.into_iter().skip(2000) {
+                                let _ = fs::remove_file(old);
+                            }
                         }
                     }
                 });

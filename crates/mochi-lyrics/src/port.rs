@@ -2,45 +2,39 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde_json::Value;
+use serde::Deserialize;
 
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
-const MAX_TIMESPAN_TICKS: i128 = i64::MAX as i128;
 
-static TIMESTAMP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[([0-9]+):([0-9]+(?:\.[0-9]+)?)\]").expect("valid regex"));
+static TIMESTAMP_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\[([0-9]+):([0-9]+(?:\.[0-9]+)?)\]").ok());
 
-static NOISE_RE: LazyLock<Regex> = LazyLock::new(|| {
+static NOISE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\s*[\(\[][^\)\]]*\b(official|video|lyrics?|lirik|audio|visuali[sz]er|klip|clip|remaster(ed)?|hd|4k|mv)\b[^\)\]]*[\)\]]",
     )
-    .expect("valid regex")
+    .ok()
 });
 
-static FEATURING_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\s+[\(\[]?(ft\.?|feat\.?|featuring)\s.*$").expect("valid regex")
+static FEATURING_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)\s+[\(\[]?(ft\.?|feat\.?|featuring)\s.*$").ok());
+
+static VERSION_SUFFIX_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s+-\s+.*\b(remaster(ed)?|live|version|versi|edit|mix|mono|stereo)\b.*$").ok()
 });
 
-static VERSION_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\s+-\s+.*\b(remaster(ed)?|live|version|versi|edit|mix|mono|stereo)\b.*$")
-        .expect("valid regex")
-});
-
-static CHANNEL_NOISE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(\s*-\s*Topic|VEVO|\s+Official)$").expect("valid regex"));
-
-static BROWSER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)chrome|msedge|firefox|brave|opera|vivaldi").expect("valid regex")
-});
+static CHANNEL_NOISE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)(\s*-\s*Topic|VEVO|\s+Official)$").ok());
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LyricLine {
     pub time_seconds: f64,
     pub text: String,
-    ticks: i128,
+    ticks: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,22 +44,36 @@ pub struct TrackQuery {
     pub from_browser: bool,
 }
 
-fn seconds_to_ticks(seconds: f64) -> Result<i128, String> {
+fn seconds_to_ticks(seconds: f64) -> Result<i64, &'static str> {
     if seconds.is_nan() {
-        return Err("TimeSpan does not accept floating point Not-a-Number values.".to_string());
+        return Err("TimeSpan does not accept floating point Not-a-Number values.");
     }
     if seconds.is_infinite() {
-        return Err("TimeSpan overflowed because the duration is too long.".to_string());
+        return Err("TimeSpan overflowed because the duration is too long.");
     }
     let ticks = (seconds * TICKS_PER_SECOND).round();
-    if ticks < (i64::MIN as f64) || ticks > (i64::MAX as f64) {
-        return Err("TimeSpan overflowed because the duration is too long.".to_string());
+    if ticks < (i64::MIN as f64) || ticks >= (i64::MAX as f64) {
+        return Err("TimeSpan overflowed because the duration is too long.");
     }
-    Ok(ticks as i128)
+    Ok(ticks as i64)
 }
 
-fn ticks_to_seconds(ticks: i128) -> f64 {
+fn ticks_to_seconds(ticks: i64) -> f64 {
     (ticks as f64) / TICKS_PER_SECOND
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn is_browser_app(source_app: &str) -> bool {
+    const BROWSERS: &[&str] = &["chrome", "msedge", "firefox", "brave", "opera", "vivaldi"];
+    BROWSERS.iter().any(|b| contains_ascii_ci(source_app, b))
 }
 
 /// Parses LRC timestamped lyrics into sorted [`LyricLine`] entries.
@@ -80,11 +88,13 @@ fn ticks_to_seconds(ticks: i128) -> f64 {
 /// assert_eq!(lyrics_index_at(&lines, 25.0), 1);
 /// ```
 pub fn parse_lyrics(lrc: &str) -> Option<Vec<LyricLine>> {
+    let ts_re = TIMESTAMP_RE.as_ref()?;
     let mut lines = Vec::new();
+    let mut stamps: Vec<i64> = Vec::with_capacity(4);
     for raw in lrc.split('\n') {
-        let mut stamps = Vec::new();
+        stamps.clear();
         let mut last_end = 0usize;
-        for cap in TIMESTAMP_RE.captures_iter(raw) {
+        for cap in ts_re.captures_iter(raw) {
             let full = cap.get(0)?;
             last_end = full.end();
             let mins: i64 = cap.get(1)?.as_str().parse().ok()?;
@@ -96,11 +106,17 @@ pub fn parse_lyrics(lrc: &str) -> Option<Vec<LyricLine>> {
         if stamps.is_empty() {
             continue;
         }
-        let text = raw[last_end..].trim().to_string();
-        for ticks in stamps {
+        let mut text = Some(raw[last_end..].trim().to_string());
+        let last_idx = stamps.len() - 1;
+        for (i, &ticks) in stamps.iter().enumerate() {
+            let line_text = if i == last_idx {
+                text.take().unwrap_or_default()
+            } else {
+                text.as_deref().unwrap_or_default().to_string()
+            };
             lines.push(LyricLine {
                 time_seconds: ticks_to_seconds(ticks),
-                text: text.clone(),
+                text: line_text,
                 ticks,
             });
         }
@@ -113,7 +129,7 @@ pub fn parse_lyrics(lrc: &str) -> Option<Vec<LyricLine>> {
     }
 }
 
-fn index_at_ticks(lines: &[LyricLine], pos_ticks: i128) -> isize {
+fn index_at_ticks(lines: &[LyricLine], pos_ticks: i64) -> isize {
     let mut lo: isize = 0;
     let mut hi: isize = lines.len() as isize - 1;
     let mut found: isize = -1;
@@ -140,10 +156,7 @@ pub fn lyrics_until_next_line(lines: &[LyricLine], position_seconds: f64) -> Opt
     let pos_ticks = seconds_to_ticks(position_seconds).ok()?;
     let next = index_at_ticks(lines, pos_ticks) + 1;
     if (next as usize) < lines.len() {
-        let diff = lines[next as usize].ticks - pos_ticks;
-        if diff.abs() > MAX_TIMESPAN_TICKS {
-            return None;
-        }
+        let diff = lines[next as usize].ticks.checked_sub(pos_ticks)?;
         Some(ticks_to_seconds(diff))
     } else {
         None
@@ -151,27 +164,39 @@ pub fn lyrics_until_next_line(lines: &[LyricLine], position_seconds: f64) -> Opt
 }
 
 pub fn track_query_from(title: &str, artist: &str, source_app: &str) -> TrackQuery {
-    let mut artist = artist.trim().to_string();
-    let mut title = title.trim().to_string();
+    let mut artist = artist.trim();
+    let mut title = title.trim();
 
-    let is_browser = BROWSER_RE.is_match(source_app);
+    let is_browser = is_browser_app(source_app);
     if let Some(dash) = title.find(" - ")
         && dash > 0
         && (is_browser || artist.is_empty())
     {
-        artist = title[..dash].to_string();
-        title = title[dash + 3..].to_string();
+        artist = &title[..dash];
+        title = &title[dash + 3..];
     }
 
-    let step1 = VERSION_SUFFIX_RE.replace_all(&title, "");
-    let step2 = NOISE_RE.replace_all(&step1, "");
-    let step3 = FEATURING_RE.replace_all(&step2, "");
-    title = step3.trim().to_string();
-    artist = CHANNEL_NOISE_RE.replace_all(&artist, "").trim().to_string();
+    let step1: Cow<'_, str> = match VERSION_SUFFIX_RE.as_ref() {
+        Some(re) => re.replace_all(title, ""),
+        None => Cow::Borrowed(title),
+    };
+    let step2: Cow<'_, str> = match NOISE_RE.as_ref() {
+        Some(re) => re.replace_all(&step1, ""),
+        None => Cow::Borrowed(step1.as_ref()),
+    };
+    let step3: Cow<'_, str> = match FEATURING_RE.as_ref() {
+        Some(re) => re.replace_all(&step2, ""),
+        None => Cow::Borrowed(step2.as_ref()),
+    };
+    let cleaned_title = step3.trim().to_string();
+    let cleaned_artist = match CHANNEL_NOISE_RE.as_ref() {
+        Some(re) => re.replace_all(artist, "").trim().to_string(),
+        None => artist.trim().to_string(),
+    };
 
     TrackQuery {
-        artist,
-        title,
+        artist: cleaned_artist,
+        title: cleaned_title,
         from_browser: is_browser,
     }
 }
@@ -253,25 +278,32 @@ pub fn lyrics_cache_key(artist: &str, title: &str) -> String {
     sha1_hex_upper(key.as_bytes())
 }
 
+#[derive(Deserialize)]
+struct LrcLibItem<'a> {
+    #[serde(rename = "syncedLyrics", default, borrow)]
+    synced_lyrics: Option<Cow<'a, str>>,
+    #[serde(default)]
+    duration: Option<f64>,
+}
+
 pub fn pick_best_lyrics(
     json_str: &str,
     duration_seconds: f64,
     max_duration_diff: f64,
 ) -> Option<String> {
-    let doc = serde_json::from_str::<Value>(json_str).ok()?;
-    let arr = doc.as_array()?;
+    let items: Vec<LrcLibItem<'_>> = serde_json::from_str(json_str).ok()?;
     let dur_ticks = seconds_to_ticks(duration_seconds).ok()?;
     let dur_secs = ticks_to_seconds(dur_ticks);
 
-    let mut best: Option<String> = None;
+    let mut best: Option<Cow<'_, str>> = None;
     let mut best_diff = f64::MAX;
-    for item in arr {
-        let Some(synced) = item.get("syncedLyrics").and_then(Value::as_str) else {
+    for item in items {
+        let Some(synced) = item.synced_lyrics else {
             continue;
         };
         let mut diff = 0.0;
         if dur_ticks > 0
-            && let Some(d) = item.get("duration").and_then(Value::as_f64)
+            && let Some(d) = item.duration
         {
             diff = (d - dur_secs).abs();
         }
@@ -280,10 +312,10 @@ pub fn pick_best_lyrics(
         }
         if diff < best_diff {
             best_diff = diff;
-            best = Some(synced.to_string());
+            best = Some(synced);
         }
     }
-    best
+    best.map(Cow::into_owned)
 }
 
 #[cfg(test)]

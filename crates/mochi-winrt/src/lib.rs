@@ -25,6 +25,7 @@ pub mod native;
 pub mod notifications;
 pub mod paths;
 pub mod pipe;
+pub mod raii;
 pub mod strings;
 pub mod sysinfo;
 pub mod system_actions;

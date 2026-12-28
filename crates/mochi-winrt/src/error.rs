@@ -54,8 +54,8 @@ pub enum HttpError {
     TooManyRedirects,
     #[error("Download size overflow")]
     DownloadSizeOverflow,
-    #[error("{0}")]
-    Url(#[from] url::ParseError),
+    #[error("Invalid URL")]
+    InvalidUrl,
     #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]

@@ -46,6 +46,18 @@ impl Spring {
     }
 
     pub fn step(&mut self, mut seconds: f64) -> bool {
+        if self.value == self.target
+            && self.velocity == 0.0
+            && self.value.is_finite()
+            && self.stiffness.is_finite()
+            && self.stiffness > 0.0
+            && self.damping_ratio.is_finite()
+            && self.damping_ratio >= 0.0
+            && self.epsilon.is_finite()
+            && self.epsilon > 0.0
+        {
+            return false;
+        }
         if !self.value.is_finite() {
             self.value = 0.0;
         }

@@ -594,18 +594,28 @@ fn focus_dirties_once_per_second_and_weather_uses_slow_ambient_pacing() {
     app.poll_periodic(None);
     assert!(app.dirty);
 
-    // Settled Weather page uses 84ms (12 FPS) ambient pacing once header_cozmo blink settles
+    // Settled static Weather and Pray pages sleep at Idle once header_cozmo blink settles
     app.show_page("weather", 300, None);
     app.snap_all_springs();
     app.animating = false;
     for _ in 0..120 {
         app.step_animations(0.033);
-        if app.frame_pacing() == FramePacing::Ambient && app.ambient_interval_ms() == 84 {
+        if app.frame_pacing() == FramePacing::Idle {
             break;
         }
     }
-    assert_eq!(app.frame_pacing(), FramePacing::Ambient);
-    assert_eq!(app.ambient_interval_ms(), 84);
+    assert_eq!(app.frame_pacing(), FramePacing::Idle);
+
+    app.show_page("pray", 300, None);
+    app.snap_all_springs();
+    app.animating = false;
+    for _ in 0..120 {
+        app.step_animations(0.033);
+        if app.frame_pacing() == FramePacing::Idle {
+            break;
+        }
+    }
+    assert_eq!(app.frame_pacing(), FramePacing::Idle);
 
     app.set_expanded(false, None);
     app.start_bench(None);
@@ -698,12 +708,12 @@ fn water_drink_undo_and_prayer_mute_update_state() {
     assert_eq!(app.water_today_ml(), 250);
 
     app.recompute_prayer_schedule();
-    let first_name = app.pray_schedule.as_ref().unwrap().prayers[0].name.clone();
-    assert!(!app.is_prayer_muted(&first_name));
+    let first_name = app.pray_schedule.as_ref().unwrap().prayers[0].name;
+    assert!(!app.is_prayer_muted(first_name));
     app.toggle_pray_mute(0);
-    assert!(app.is_prayer_muted(&first_name));
+    assert!(app.is_prayer_muted(first_name));
     app.toggle_pray_mute(0);
-    assert!(!app.is_prayer_muted(&first_name));
+    assert!(!app.is_prayer_muted(first_name));
 
     app.store.data.settings.weather_latitude = Some(-6.2);
     app.store.data.settings.weather_longitude = Some(106.8);

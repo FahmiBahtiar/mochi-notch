@@ -8,7 +8,6 @@ use super::{FramePacing, HoverTarget, NotchApp, NotchPage, TAB_COUNT};
 
 impl NotchApp {
     pub fn step_animations(&mut self, dt: f64) -> bool {
-        let scene_dt = dt.min(0.1);
         let dt = dt.min(0.05);
         if self.reduce_motion {
             self.width.snap();
@@ -349,22 +348,6 @@ impl NotchApp {
 
         if !self.reduce_motion
             && self.is_visible()
-            && self.expanded
-            && self.page == NotchPage::Weather
-        {
-            self.weather_anim_phase =
-                (self.weather_anim_phase + scene_dt * 2.2) % (std::f64::consts::TAU * 100.0);
-            self.dirty = true;
-        }
-        if !self.reduce_motion && self.is_visible() && self.expanded && self.page == NotchPage::Pray
-        {
-            self.pray_anim_phase =
-                (self.pray_anim_phase + scene_dt * 1.8) % (std::f64::consts::TAU * 100.0);
-            self.dirty = true;
-        }
-
-        if !self.reduce_motion
-            && self.is_visible()
             && self.activities.iter().any(|a| a.state == "Running")
         {
             self.agent_pulse_phase =
@@ -536,8 +519,6 @@ impl NotchApp {
             || self.music_companion.is_animating(self.reduce_motion)
             || self.news_companion.is_animating(self.reduce_motion)
             || (!self.reduce_motion && self.activities.iter().any(|a| a.state == "Running"))
-            || (self.expanded && self.page == NotchPage::Weather && !self.reduce_motion)
-            || (self.expanded && self.page == NotchPage::Pray && !self.reduce_motion)
             || (self.page == NotchPage::Agenda && self.calendar_fetching)
             || (self.page == NotchPage::Tasks && self.tasks_syncing)
             || (self.page == NotchPage::Weather && self.weather_searching);

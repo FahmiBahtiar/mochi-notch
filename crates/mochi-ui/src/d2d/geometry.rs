@@ -194,7 +194,7 @@ impl D2dFactories {
                 sink.SetFillMode(D2D1_FILL_MODE_WINDING);
             }
             let mut open = false;
-            for &cmd in def.cmds {
+            for cmd in def.cmds() {
                 match cmd {
                     SvgCmd::MoveTo(x, y) => {
                         if open {

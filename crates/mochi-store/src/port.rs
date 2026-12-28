@@ -405,11 +405,11 @@ fn normalize_store_data(data: &mut StoreData) {
     }
 
     let s = &mut data.settings;
-    s.language = match s.language.as_deref() {
-        Some("en") => Some("en".to_string()),
-        Some("id") | Some("id-ID") => Some("id".to_string()),
-        _ => None,
-    };
+    match s.language.as_deref() {
+        Some("en") | Some("id") => {}
+        Some("id-ID") => s.language = Some("id".to_string()),
+        _ => s.language = None,
+    }
     s.hover_delay_ms = s.hover_delay_ms.clamp(0, 1000);
     s.calendar_reminder_minutes = s.calendar_reminder_minutes.clamp(0, 30);
     s.focus_minutes = s.focus_minutes.clamp(5, 120);
