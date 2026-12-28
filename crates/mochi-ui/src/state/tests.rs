@@ -636,9 +636,9 @@ fn v5_layout_and_theme_invariants() {
     let mut app = NotchApp::new(None, None, None, None);
     app.set_expanded(true, None);
     app.sync_tab_dock_targets(None);
-    for i in 0..TAB_COUNT {
+    for (i, slot) in app.tab_slot_w.iter().enumerate() {
         assert!(
-            app.tab_slot_w[i].target > 0.0,
+            slot.target > 0.0,
             "tab {i} should be visible in unified flight bar"
         );
     }
