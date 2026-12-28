@@ -3,9 +3,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::d2d::{FontKind, HAlign, TextStyle, VAlign};
 use crate::features::companion::render::draw_companion_sprite;
-use crate::features::widgets::render::{
-    draw_circle_button, draw_icon_button, rounded_rect_geom, weather_lucide_name,
-};
+use crate::features::widgets::render::{draw_circle_button, draw_icon_button, weather_lucide_name};
 use crate::render::{RectF, RenderCtx};
 use crate::state::{HoverTarget, NotchApp};
 use crate::theme::{
@@ -57,24 +55,8 @@ pub(crate) fn draw_media_page(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, rect:
 
         if let Some(ref frame) = app.artwork_frame
             && let Some(bmp) = ctx.surf.get_or_upload_image(app.artwork_id, frame)
-            && let Some(rgeom) = rounded_rect_geom(
-                ctx.factories,
-                disc_cx - 28.0,
-                disc_cy - 28.0,
-                56.0,
-                56.0,
-                28.0,
-            )
         {
-            ctx.surf.push_layer(
-                RectF::square(disc_cx - 28.0, disc_cy - 28.0, 56.0),
-                1.0,
-                Some(&rgeom),
-                None,
-            );
-            ctx.surf
-                .draw_bitmap(&bmp, disc_cx - 28.0, disc_cy - 28.0, 56.0, 56.0, 1.0);
-            ctx.surf.pop_layer();
+            ctx.surf.draw_bitmap_circle(&bmp, disc_cx, disc_cy, 28.0);
             ctx.surf
                 .draw_ellipse(disc_cx, disc_cy, 28.0, 28.0, SIGNAL_AMBER, 1.5);
             ctx.surf.fill_ellipse(disc_cx, disc_cy, 5.0, 5.0, GROUND);
@@ -340,8 +322,11 @@ pub(crate) fn draw_media_page(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, rect:
             let lw = (px + pw - 20.0 - lx).max(80.0);
             let lh = div_h;
 
-            let hkey = (app.lyrics_track.clone(), lw.to_bits());
-            if app.lyric_heights_key != hkey || app.lyric_line_heights.len() != lyrics.lines.len() {
+            let lw_bits = lw.to_bits();
+            if app.lyric_heights_key.0.as_deref() != app.lyrics_track.as_deref()
+                || app.lyric_heights_key.1 != lw_bits
+                || app.lyric_line_heights.len() != lyrics.lines.len()
+            {
                 app.lyric_line_heights.clear();
                 app.lyric_line_heights.reserve(lyrics.lines.len());
                 let mut y_acc = 0.0_f32;
@@ -357,7 +342,7 @@ pub(crate) fn draw_media_page(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, rect:
                     app.lyric_line_heights.push((y_acc, row_h));
                     y_acc += row_h;
                 }
-                app.lyric_heights_key = hkey;
+                app.lyric_heights_key = (app.lyrics_track.clone(), lw_bits);
             }
             let active_idx = app.lyric_index.max(0) as usize;
             let target_center = app
@@ -426,12 +411,18 @@ pub(crate) fn draw_media_page(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, rect:
             ctx.surf.pop_clip();
         }
     } else {
-        let now = Local::now();
-        let time_s = format!("{:02}:{:02}", now.hour(), now.minute());
+        let fallback;
+        let time_s: &str = if app.clock_text.is_empty() {
+            let now = Local::now();
+            fallback = format!("{:02}:{:02}", now.hour(), now.minute());
+            &fallback
+        } else {
+            &app.clock_text
+        };
         let tw = ctx
             .factories
             .measure_text(
-                &time_s,
+                time_s,
                 200.0,
                 TextStyle::measure(FontKind::Num, 38.0).semibold().tabular(),
             )
@@ -444,7 +435,7 @@ pub(crate) fn draw_media_page(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, rect:
         let rx = px + (pw - row_w) / 2.0;
         ctx.surf.draw_text(
             ctx.factories,
-            &time_s,
+            time_s,
             RectF::new(rx, by, tw + 4.0, 48.0),
             TextStyle::new(FontKind::Num, 38.0, TEXT_PRIMARY)
                 .semibold()

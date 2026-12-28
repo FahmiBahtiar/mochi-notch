@@ -8,10 +8,9 @@ publish.workspace = true
 description = "Direct2D + DirectWrite + Win32 100Hz notch UI and Settings window for Mochi"
 
 [dependencies]
-chrono = "0.4"
-png = "0.18"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+serde_json = "1"
 mochi-winrt = { path = "../mochi-winrt" }
 
 [dependencies.windows]
@@ -20,8 +19,12 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",

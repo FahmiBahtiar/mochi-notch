@@ -361,15 +361,19 @@ pub(super) fn draw_expanded_view(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, re
 
     // Notification Bell Pill
     let unread_notifs = app.unread_notifications_count();
-    let notif_count_str = if unread_notifs > 99 {
-        "99+".to_string()
+    let notif_count_buf;
+    let notif_count_str: &str = if unread_notifs == 0 {
+        ""
+    } else if unread_notifs > 99 {
+        "99+"
     } else {
-        unread_notifs.to_string()
+        notif_count_buf = unread_notifs.to_string();
+        &notif_count_buf
     };
     let notif_count_w = if unread_notifs > 0 {
         ctx.factories
             .measure_text(
-                &notif_count_str,
+                notif_count_str,
                 36.0,
                 TextStyle::measure(FontKind::Num, 11.0).semibold().tabular(),
             )
@@ -447,7 +451,7 @@ pub(super) fn draw_expanded_view(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, re
     if unread_notifs > 0 {
         ctx.surf.draw_text(
             ctx.factories,
-            &notif_count_str,
+            notif_count_str,
             RectF::new(bell_icon_x + 15.0, btn_y, notif_count_w + 4.0, btn_sz),
             TextStyle::new(FontKind::Num, 11.0, SIGNAL_AMBER)
                 .semibold()
@@ -460,13 +464,15 @@ pub(super) fn draw_expanded_view(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, re
     }
     right_start = bell_x;
 
-    // 3. Center: Unified 10-Tab Flight Nav Pill
+    // 3. Center: Unified 12-Tab Flight Nav Pill
+    app.ensure_tab_active_widths(Some(ctx.factories));
     draw_flight_nav(
         app,
         ctx,
         ex + ew * 0.5,
         (left_end + 8.0, right_start - 8.0),
         (hy, hh),
+        unread_notifs,
     );
 
     // Hairline divider below Unified Top Flight Bar

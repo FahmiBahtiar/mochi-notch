@@ -166,7 +166,7 @@ pub(crate) fn draw_system_page(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, rect
     let body_h = (sh - 28.0).max(90.0);
     let body_rect = RectF::new(sx, body_y, sw, body_h);
 
-    let Some(snap) = app.system_snapshot.clone() else {
+    let Some(ref snap) = app.system_snapshot else {
         ctx.surf.draw_text(
             ctx.factories,
             s.sys_sampling,
@@ -178,10 +178,10 @@ pub(crate) fn draw_system_page(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, rect
     };
 
     match app.system_subtab {
-        SystemSubTab::Overview => draw_overview(app, ctx, &snap, body_rect),
-        SystemSubTab::Cpu => draw_cpu_detail(app, ctx, &snap, body_rect),
-        SystemSubTab::Gpu => draw_gpu_detail(app, ctx, &snap, body_rect),
-        SystemSubTab::MemoryDisk => draw_mem_disk_detail(app, ctx, &snap, body_rect),
-        SystemSubTab::Network => draw_network_detail(app, ctx, &snap, body_rect),
+        SystemSubTab::Overview => draw_overview(app, ctx, snap, body_rect),
+        SystemSubTab::Cpu => draw_cpu_detail(app, ctx, snap, body_rect),
+        SystemSubTab::Gpu => draw_gpu_detail(app, ctx, snap, body_rect),
+        SystemSubTab::MemoryDisk => draw_mem_disk_detail(app, ctx, snap, body_rect),
+        SystemSubTab::Network => draw_network_detail(app, ctx, snap, body_rect),
     }
 }

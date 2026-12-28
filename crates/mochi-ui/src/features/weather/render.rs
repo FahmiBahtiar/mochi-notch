@@ -46,7 +46,7 @@ pub(crate) fn draw_weather_page(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, rec
         return;
     }
 
-    let Some(rep) = app.weather_report.clone() else {
+    let Some(ref rep) = app.weather_report else {
         return;
     };
 

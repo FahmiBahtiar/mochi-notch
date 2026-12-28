@@ -59,6 +59,111 @@ fn copilot_hook_translates_prompt_tool_and_stop() {
 }
 
 #[test]
+fn antigravity_hook_translates_session_prompt_tools_and_stop() {
+    let start = translate_agent_hook(
+        "antigravity",
+        Some(
+            r#"{"hookEventName":"SessionStart","conversationId":"agy-1","workspacePaths":["C:\\src\\Mochi"]}"#,
+        ),
+    );
+    assert_eq!(start.output, Some("{}"));
+    assert_eq!(start.folder.as_deref(), Some("C:\\src\\Mochi"));
+    let start_req = start.request.unwrap();
+    assert!(start_req.contains("\"id\":\"antigravity-agy-1\""));
+    assert!(start_req.contains("\"icon\":\"antigravity\""));
+    assert!(start_req.contains("\"title\":\"Mochi\""));
+    assert!(start_req.contains("Session started"));
+
+    let prompt = translate_agent_hook(
+        "antigravity",
+        Some(
+            r#"{"hookEventName":"PreInvocation","conversationId":"agy-1","cwd":"C:\\src\\Mochi","invocationNum":0,"lastUserInput":"audit performance"}"#,
+        ),
+    );
+    assert_eq!(prompt.output, Some("{}"));
+    assert!(prompt.request.unwrap().contains("audit performance"));
+
+    let followup = translate_agent_hook(
+        "antigravity",
+        Some(
+            r#"{"hookEventName":"PreInvocation","conversationId":"agy-1","cwd":"C:\\src\\Mochi","invocationNum":2,"lastUserInput":"audit performance"}"#,
+        ),
+    );
+    assert_eq!(followup.output, Some("{}"));
+    assert!(followup.request.unwrap().contains("Thinking"));
+
+    let pre_tool = translate_agent_hook(
+        "antigravity",
+        Some(
+            r#"{"hookEventName":"PreToolUse","conversationId":"agy-1","cwd":"C:\\src\\Mochi","toolCall":{"id":"t1","name":"run_command"}}"#,
+        ),
+    );
+    assert_eq!(pre_tool.output, Some("{\"decision\":\"allow\"}"));
+    assert!(pre_tool.request.unwrap().contains("Using run_command"));
+
+    let post_ok = translate_agent_hook(
+        "antigravity",
+        Some(
+            r#"{"hookEventName":"PostToolUse","conversationId":"agy-1","cwd":"C:\\src\\Mochi","toolCall":{"id":"t1","name":"run_command"}}"#,
+        ),
+    );
+    assert_eq!(post_ok.output, Some("{}"));
+    assert!(post_ok.request.unwrap().contains("Ran run_command"));
+
+    let post_err = translate_agent_hook(
+        "antigravity",
+        Some(
+            r#"{"hookEventName":"PostToolUse","conversationId":"agy-1","cwd":"C:\\src\\Mochi","toolCall":{"id":"t1","name":"run_command"},"error":"exit status 1"}"#,
+        ),
+    );
+    assert_eq!(post_err.output, Some("{}"));
+    assert!(
+        post_err
+            .request
+            .unwrap()
+            .contains("Tool error: run_command")
+    );
+
+    let stop_done = translate_agent_hook(
+        "antigravity",
+        Some(
+            r#"{"hookEventName":"Stop","conversationId":"agy-1","cwd":"C:\\src\\Mochi","terminationReason":"NO_TOOL_CALL"}"#,
+        ),
+    );
+    assert_eq!(stop_done.output, Some("{\"decision\":\"stop\"}"));
+    assert!(stop_done.request.unwrap().contains("\"state\":\"done\""));
+
+    let stop_fail = translate_agent_hook(
+        "antigravity",
+        Some(
+            r#"{"hookEventName":"Stop","conversationId":"agy-1","cwd":"C:\\src\\Mochi","terminationReason":"ERROR","error":"rate limit"}"#,
+        ),
+    );
+    assert_eq!(stop_fail.output, Some("{\"decision\":\"stop\"}"));
+    let fail_req = stop_fail.request.unwrap();
+    assert!(fail_req.contains("\"state\":\"failed\""));
+    assert!(fail_req.contains("rate limit"));
+
+    let stop_cancel = translate_agent_hook(
+        "antigravity",
+        Some(
+            r#"{"hookEventName":"Stop","conversationId":"agy-1","terminationReason":"USER_CANCELED"}"#,
+        ),
+    );
+    assert_eq!(stop_cancel.output, Some("{\"decision\":\"stop\"}"));
+    assert_eq!(
+        stop_cancel.request.as_deref(),
+        Some(r#"{"op":"end","id":"antigravity-agy-1"}"#)
+    );
+
+    let setup = agent_hook_setup("antigravity").expect("antigravity setup");
+    assert!(setup.contains(r"%USERPROFILE%\.gemini\config\hooks.json"));
+    assert!(setup.contains("\"mochi\""));
+    assert!(setup.contains("\"PreToolUse\""));
+    assert!(setup.contains("\"matcher\": \"*\""));
+}
+
+#[test]
 fn build_command_handles_unicode_and_edge_cases() {
     let unicode_samples = [
         "héllo wörld",

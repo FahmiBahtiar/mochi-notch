@@ -8,8 +8,8 @@ publish.workspace = true
 description = "Task list, natural time parser, Google Tasks merge, and reminder formatting for Mochi"
 
 [dependencies]
-chrono = "0.4"
-regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 
 [lints]
 workspace = true

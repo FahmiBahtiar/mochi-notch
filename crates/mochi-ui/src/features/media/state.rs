@@ -61,7 +61,9 @@ impl NotchApp {
                 self.artwork_frame = f.decode_thumbnail_bytes(bytes, 256);
                 self.artwork_id = m.thumbnail_id;
                 let target = if self.store.data.settings.use_artwork_accent {
-                    f.extract_accent_from_bytes(bytes)
+                    self.artwork_frame
+                        .as_ref()
+                        .map_or(DEFAULT_ACCENT, D2dFactories::extract_accent_from_frame)
                 } else {
                     MONOCHROME_ACCENT
                 };

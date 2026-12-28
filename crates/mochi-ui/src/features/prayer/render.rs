@@ -49,7 +49,7 @@ pub(crate) fn draw_pray_page(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, rect: 
     if app.pray_schedule.is_none() {
         app.recompute_prayer_schedule();
     }
-    let Some(sched) = app.pray_schedule.clone() else {
+    let Some(ref sched) = app.pray_schedule else {
         return;
     };
     let now = Local::now().naive_local();
@@ -247,7 +247,7 @@ pub(crate) fn draw_pray_page(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, rect: 
     // Full-Width Panoramic Celestial Horizon Arc
     let arc_top = wy + 26.0;
     let arc_h = (wh - 66.0).max(72.0);
-    draw_prayer_horizon(app, ctx, &sched, now, RectF::new(wx, arc_top, ww, arc_h));
+    draw_prayer_horizon(app, ctx, sched, now, RectF::new(wx, arc_top, ww, arc_h));
 
     // Bottom Telemetry Strip
     let strip_y = wy + wh - 36.0;
@@ -276,14 +276,14 @@ pub(crate) fn draw_pray_page(app: &mut NotchApp, ctx: &mut RenderCtx<'_>, rect: 
     let name_w = ctx
         .factories
         .measure_text(
-            &next_entry.name,
+            next_entry.name,
             120.0,
             TextStyle::measure(FontKind::Ui, 13.0).semibold(),
         )
         .0;
     ctx.surf.draw_text(
         ctx.factories,
-        &next_entry.name,
+        next_entry.name,
         RectF::new(name_x, strip_y + 6.0, name_w + 4.0, 28.0),
         TextStyle::new(FontKind::Ui, 13.0, SIGNAL_AMBER)
             .semibold()

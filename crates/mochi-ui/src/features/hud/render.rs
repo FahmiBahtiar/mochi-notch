@@ -7,7 +7,7 @@ use mochi_winrt::strings::{fmt1, fmt2};
 use crate::d2d::{D2dFactories, D2dSurface, FontKind, HAlign, RectF, TextStyle, VAlign};
 use crate::features::companion::render::draw_companion_sprite;
 use crate::features::companion::state::CompanionMode;
-use crate::features::widgets::render::{draw_icon_view, rounded_rect_geom, weather_lucide_name};
+use crate::features::widgets::render::{draw_icon_view, weather_lucide_name};
 use crate::state::{NEWS_WIDTH, NotchApp};
 use crate::theme::{
     CAMERA_BRUSH, EDGE_STROKE, MICROPHONE_BRUSH, SIGNAL_AMBER, SURFACE_HI, TEXT_PRIMARY,
@@ -111,11 +111,8 @@ pub(crate) fn draw_compact_view(
         if has_art
             && let Some(ref frame) = app.artwork_frame
             && let Some(bmp) = surf.get_or_upload_image(app.artwork_id, frame)
-            && let Some(rgeom) = rounded_rect_geom(factories, inner_x, ay, 18.0, 18.0, 9.0)
         {
-            surf.push_layer(RectF::square(inner_x, ay, 18.0), 1.0, Some(&rgeom), None);
-            surf.draw_bitmap(&bmp, inner_x, ay, 18.0, 18.0, 1.0);
-            surf.pop_layer();
+            surf.draw_bitmap_circle(&bmp, inner_x + 9.0, ay + 9.0, 9.0);
             surf.draw_ellipse(inner_x + 9.0, ay + 9.0, 8.5, 8.5, EDGE_STROKE, 1.0);
         } else {
             surf.fill_ellipse(inner_x + 9.0, ay + 9.0, 9.0, 9.0, SURFACE_HI);

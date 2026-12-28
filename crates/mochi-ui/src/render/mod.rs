@@ -52,6 +52,16 @@ pub struct HitMapOrigin {
 }
 
 impl HitMapOrigin {
+    pub fn from_window(x: i32, y: i32, window_w: f64, window_h: f64, scale: f64) -> Self {
+        Self {
+            x,
+            y,
+            w: window_w.max(1.0).round() as i32,
+            h: window_h.max(1.0).round() as i32,
+            scale,
+        }
+    }
+
     pub fn matches(&self, x: i32, y: i32, w: i32, h: i32, scale: f64) -> bool {
         self.x == x
             && self.y == y
@@ -96,6 +106,17 @@ pub struct HitMap {
 }
 
 impl HitMap {
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.notch_rect = None;
+        self.bubble_rect = None;
+        self.panel_rect = None;
+        self.progress_rect = None;
+        self.action_vol_rect = None;
+        self.action_bright_rect = None;
+        self.scroll_rect = None;
+    }
+
     pub fn push(&mut self, rect: RectF, target: HoverTarget) {
         self.items.push((rect, target));
     }
@@ -121,6 +142,17 @@ impl HitMap {
 
 pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2dSurface) -> HitMap {
     let mut hits = HitMap::default();
+    render_notch_into(app, factories, surf, &mut hits);
+    hits
+}
+
+pub fn render_notch_into(
+    app: &mut NotchApp,
+    factories: &D2dFactories,
+    surf: &mut D2dSurface,
+    hits: &mut HitMap,
+) {
+    hits.clear();
     let cx = (app.window_w / 2.0) as f32;
     let width = app.width.value.max(24.0);
     let height = app.height.value.max(14.0);
@@ -150,7 +182,7 @@ pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2d
         let mut ctx = RenderCtx {
             factories,
             surf,
-            hits: &mut hits,
+            hits,
             interactive: progress > 0.7,
         };
         draw_bubble(app, &mut ctx, cx, width, compact_opacity, no_shadow);
@@ -375,7 +407,7 @@ pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2d
         let mut ctx = RenderCtx {
             factories,
             surf,
-            hits: &mut hits,
+            hits,
             interactive: progress > 0.7,
         };
         draw_expanded_view(app, &mut ctx, exp_rect);
@@ -387,7 +419,6 @@ pub fn render_notch(app: &mut NotchApp, factories: &D2dFactories, surf: &mut D2d
     } else {
         surf.pop_clip();
     }
-    hits
 }
 
 fn draw_drag_approach(

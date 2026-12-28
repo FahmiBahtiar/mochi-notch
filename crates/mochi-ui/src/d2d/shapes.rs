@@ -12,6 +12,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 use super::{D2dFactories, D2dSurface, RectF};
 use crate::theme::Color;
 
+#[derive(Clone)]
 pub(super) struct CachedCurve {
     points: Vec<(u32, u32)>,
     baseline_bits: u32,
@@ -19,22 +20,23 @@ pub(super) struct CachedCurve {
     stroke_geom: ID2D1Geometry,
 }
 
-#[derive(PartialEq, Eq)]
-pub(super) struct CachedLinearFill {
-    min_y_bits: u32,
-    baseline_bits: u32,
-    top_rgba: u32,
-    bot_rgba: u32,
-}
+pub(super) type LinearMaskKey = Vec<(u32, u32)>;
 
-pub(super) type LinearMaskKey = (u32, u32, u32, u32, Vec<(u32, u32)>);
-
-fn pack_color(c: Color) -> u32 {
-    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
-    (a << 24) | (r << 16) | (g << 8) | b
+fn hash_curve(points: &[(f32, f32)], baseline_bits: u32) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix_u32 = |v: u32| {
+        for b in v.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix_u32(baseline_bits);
+    mix_u32(points.len() as u32);
+    for &(x, y) in points {
+        mix_u32(x.to_bits());
+        mix_u32(y.to_bits());
+    }
+    h
 }
 
 impl D2dSurface {
@@ -74,9 +76,12 @@ impl D2dSurface {
             .min(baseline_y - 1.0);
 
         let base_bits = baseline_y.to_bits();
-        let cached_geoms = {
-            let guard = self.curve_cache.borrow();
-            guard.as_ref().and_then(|c| {
+        let curve_hash = hash_curve(points, base_bits);
+        let cached_geoms = self
+            .curve_cache
+            .borrow_mut()
+            .get(&curve_hash)
+            .and_then(|c| {
                 if c.baseline_bits == base_bits
                     && c.points.len() == points.len()
                     && c.points
@@ -84,12 +89,11 @@ impl D2dSurface {
                         .zip(points)
                         .all(|(&(cx, cy), &(px, py))| cx == px.to_bits() && cy == py.to_bits())
                 {
-                    Some((c.fill_geom.clone(), c.stroke_geom.clone()))
+                    Some((c.fill_geom, c.stroke_geom))
                 } else {
                     None
                 }
-            })
-        };
+            });
 
         let (fgeom, sgeom) = if let Some(pair) = cached_geoms {
             pair
@@ -149,71 +153,20 @@ impl D2dSurface {
                 .iter()
                 .map(|&(x, y)| (x.to_bits(), y.to_bits()))
                 .collect();
-            *self.curve_cache.borrow_mut() = Some(CachedCurve {
-                points: pts_key,
-                baseline_bits: base_bits,
-                fill_geom: fg.clone(),
-                stroke_geom: sg.clone(),
-            });
+            self.curve_cache.borrow_mut().insert(
+                curve_hash,
+                CachedCurve {
+                    points: pts_key,
+                    baseline_bits: base_bits,
+                    fill_geom: fg.clone(),
+                    stroke_geom: sg.clone(),
+                },
+            );
             (fg, sg)
         };
 
-        let fill_key = CachedLinearFill {
-            min_y_bits: min_y.to_bits(),
-            baseline_bits: base_bits,
-            top_rgba: pack_color(fill_top),
-            bot_rgba: pack_color(fill_bottom),
-        };
-        let cached_brush = self.curve_fill_cache.borrow_mut().get(&fill_key);
-        let brush = if let Some(b) = cached_brush {
-            Some(b)
-        } else {
-            let stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: fill_top.r,
-                        g: fill_top.g,
-                        b: fill_top.b,
-                        a: fill_top.a,
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: fill_bottom.r,
-                        g: fill_bottom.g,
-                        b: fill_bottom.b,
-                        a: fill_bottom.a,
-                    },
-                },
-            ];
-            // SAFETY: Creating vertical linear gradient brush for area fill.
-            let created = unsafe {
-                self.rt
-                    .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-                    .ok()
-                    .and_then(|col| {
-                        self.rt
-                            .CreateLinearGradientBrush(
-                                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                                    startPoint: Vector2::new(0.0, min_y),
-                                    endPoint: Vector2::new(0.0, baseline_y),
-                                },
-                                None,
-                                &col,
-                            )
-                            .ok()
-                    })
-            };
-            if let Some(ref b) = created {
-                self.curve_fill_cache
-                    .borrow_mut()
-                    .insert(fill_key, b.clone());
-            }
-            created
-        };
-        if let Some(brush) = brush {
+        if let Some(brush) = self.vertical_gradient_brush(fill_top, fill_bottom, min_y, baseline_y)
+        {
             // SAFETY: `self.rt`, `fgeom`, and `brush` are valid.
             unsafe { self.rt.FillGeometry(&fgeom, &brush, None) };
         }
@@ -411,21 +364,17 @@ impl D2dSurface {
         y1: f32,
         stops: &[(f32, f32)],
     ) -> Option<ID2D1LinearGradientBrush> {
-        let x0b = x0.to_bits();
-        let y0b = y0.to_bits();
-        let x1b = x1.to_bits();
-        let y1b = y1.to_bits();
         if let Some(brush) = self.linear_mask_cache.borrow_mut().get_by(|k| {
-            k.0 == x0b
-                && k.1 == y0b
-                && k.2 == x1b
-                && k.3 == y1b
-                && k.4.len() == stops.len()
-                && k.4
-                    .iter()
+            k.len() == stops.len()
+                && k.iter()
                     .zip(stops)
                     .all(|(&(kp, ka), &(sp, sa))| kp == sp.to_bits() && ka == sa.to_bits())
         }) {
+            // SAFETY: `brush` is a valid linear gradient brush owned by `self.rt`.
+            unsafe {
+                brush.SetStartPoint(Vector2::new(x0, y0));
+                brush.SetEndPoint(Vector2::new(x1, y1));
+            }
             return Some(brush);
         }
         let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
@@ -457,16 +406,10 @@ impl D2dSurface {
                 )
                 .ok()?
         };
-        let key: LinearMaskKey = (
-            x0b,
-            y0b,
-            x1b,
-            y1b,
-            stops
-                .iter()
-                .map(|&(p, a)| (p.to_bits(), a.to_bits()))
-                .collect(),
-        );
+        let key: LinearMaskKey = stops
+            .iter()
+            .map(|&(p, a)| (p.to_bits(), a.to_bits()))
+            .collect();
         self.linear_mask_cache
             .borrow_mut()
             .insert(key, brush.clone());

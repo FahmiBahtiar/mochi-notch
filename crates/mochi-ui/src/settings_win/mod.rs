@@ -39,8 +39,7 @@ use mochi_winrt::updates::launch_silent_installer;
 use crate::d2d::{D2dFactories, D2dSurface};
 use crate::render::RectF;
 use crate::state::NotchApp;
-use crate::theme::MOCHI_ICO;
-use crate::window::load_ico_from_bytes;
+use crate::window::load_app_icon;
 
 use actions::{SettingAction, handle_setting_action};
 use async_ops::{
@@ -70,6 +69,7 @@ struct CachedAgentStatus {
     claude: AgentStatus,
     cursor: AgentStatus,
     codex: AgentStatus,
+    antigravity: AgentStatus,
     on_path: bool,
 }
 
@@ -82,6 +82,7 @@ impl CachedAgentStatus {
             claude: setup.status("claude"),
             cursor: setup.status("cursor"),
             codex: setup.status("codex"),
+            antigravity: setup.status("antigravity"),
             on_path: AgentSetup::has_cli() && UserPath::contains(&cli_dir),
         }
     }
@@ -123,6 +124,8 @@ struct SettingsState {
     hwnd: HWND,
     scroll_y: f32,
     max_scroll: f32,
+    view_top: f32,
+    view_bottom: f32,
     show_welcome: bool,
     active_section: usize,
     section_ys: Vec<f32>,
@@ -248,8 +251,8 @@ pub fn open_settings_window(
         Ok(s) => s,
         Err(_) => return,
     };
-    let icon_big = load_ico_from_bytes(MOCHI_ICO, 32);
-    let icon_small = load_ico_from_bytes(MOCHI_ICO, 16);
+    let icon_big = load_app_icon(32);
+    let icon_small = load_app_icon(16);
     let (async_tx, async_rx) = mpsc::sync_channel(64);
     let cached_agents = CachedAgentStatus::load();
     let cached_autostart = Autostart::is_enabled();
@@ -260,6 +263,8 @@ pub fn open_settings_window(
         hwnd: HWND::default(),
         scroll_y: 0.0,
         max_scroll: 0.0,
+        view_top: 56.0,
+        view_bottom: 780.0,
         show_welcome,
         active_section: 0,
         section_ys: Vec::new(),

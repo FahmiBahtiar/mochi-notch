@@ -79,41 +79,28 @@ impl D2dFactories {
         }
     }
 
-    pub fn extract_accent_from_bytes(&self, bytes: &[u8]) -> Color {
-        // SAFETY: Scaling image to 12x12 PBGRA via WIC and passing to mochi_media.
-        let scaled = unsafe {
-            (|| -> Option<Vec<u8>> {
-                let stream = self.wic.CreateStream().ok()?;
-                stream.InitializeFromMemory(bytes).ok()?;
-                let decoder = self
-                    .wic
-                    .CreateDecoderFromStream(
-                        &stream,
-                        std::ptr::null(),
-                        WICDecodeMetadataCacheOnLoad,
-                    )
-                    .ok()?;
-                let frame = decoder.GetFrame(0).ok()?;
-                let scaler = self.wic.CreateBitmapScaler().ok()?;
-                scaler
-                    .Initialize(&frame, 12, 12, WICBitmapInterpolationModeFant)
-                    .ok()?;
-                let conv = self.wic.CreateFormatConverter().ok()?;
-                conv.Initialize(
-                    &scaler,
-                    &GUID_WICPixelFormat32bppPBGRA,
-                    WICBitmapDitherTypeNone,
-                    None,
-                    0.0,
-                    WICBitmapPaletteTypeMedianCut,
-                )
-                .ok()?;
-                let mut bgra = vec![0u8; 12 * 12 * 4];
-                conv.CopyPixels(std::ptr::null(), 12 * 4, &mut bgra).ok()?;
-                Some(bgra)
-            })()
-        };
-        let rgb = mochi_media::port::extract_accent_color(scaled.as_deref().unwrap_or(&[]));
+    /// Extracts an accent color directly from an already-decoded PBGRA frame by
+    /// subsampling a 12×12 grid, avoiding a redundant second WIC decode pass.
+    pub fn extract_accent_from_frame(frame: &DecodedFrame) -> Color {
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        if w == 0 || h == 0 || frame.bgra_premul.len() < w.saturating_mul(h).saturating_mul(4) {
+            let rgb = mochi_media::port::extract_accent_color(&[]);
+            return Color::rgb(rgb.r, rgb.g, rgb.b);
+        }
+        let mut grid = [0u8; 12 * 12 * 4];
+        for gy in 0..12 {
+            let sy = (gy * h + h / 24) / 12;
+            let sy = sy.min(h - 1);
+            for gx in 0..12 {
+                let sx = (gx * w + w / 24) / 12;
+                let sx = sx.min(w - 1);
+                let src = (sy * w + sx) * 4;
+                let dst = (gy * 12 + gx) * 4;
+                grid[dst..dst + 4].copy_from_slice(&frame.bgra_premul[src..src + 4]);
+            }
+        }
+        let rgb = mochi_media::port::extract_accent_color(&grid);
         Color::rgb(rgb.r, rgb.g, rgb.b)
     }
 }

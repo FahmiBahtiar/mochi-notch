@@ -1,4 +1,6 @@
-use serde_json::{Map, Value, json};
+use std::borrow::Cow;
+
+use serde::{Deserialize, Serialize};
 
 use super::{MAX_TEXT, clean_text};
 
@@ -8,6 +10,8 @@ const AGENT_WORKING_TTL_SECS: i64 = 3600;
 pub struct HookTranslation {
     pub request: Option<String>,
     pub output: Option<&'static str>,
+    pub folder: Option<String>,
+    pub is_set: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -18,6 +22,76 @@ enum HookStatus {
     Done,
     Failed,
     Ended,
+}
+
+#[derive(Deserialize)]
+struct RawToolCall<'a> {
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct RawHookPayload<'a> {
+    #[serde(borrow)]
+    hook_event_name: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "hookEventName")]
+    hook_event_name_camel: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    notification_type: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    session_id: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "sessionId")]
+    session_id_camel: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    conversation_id: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "conversationId")]
+    conversation_id_camel: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "thread-id")]
+    thread_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    cwd: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    workspace_roots: Option<Vec<Cow<'a, str>>>,
+    #[serde(borrow, rename = "workspacePaths")]
+    workspace_paths: Option<Vec<Cow<'a, str>>>,
+    #[serde(borrow)]
+    status: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "type")]
+    event_type: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    prompt: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "lastUserInput")]
+    last_user_input: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    tool_name: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "toolCall")]
+    tool_call: Option<RawToolCall<'a>>,
+    #[serde(borrow, rename = "terminationReason")]
+    termination_reason: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    error: Option<Cow<'a, str>>,
+    #[serde(rename = "invocationNum")]
+    invocation_num: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct EndHookRequest<'a> {
+    op: &'static str,
+    id: &'a str,
+}
+
+#[derive(Serialize)]
+struct SetHookRequest<'a> {
+    op: &'static str,
+    id: &'a str,
+    title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    icon: &'a str,
+    state: &'static str,
+    phrase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl: Option<i64>,
 }
 
 fn sanitize_session_id(s: &str) -> String {
@@ -33,8 +107,10 @@ fn hook_request(
     folder: Option<&str>,
     status: Option<HookStatus>,
     text: Option<&str>,
-) -> Option<String> {
-    let status = status?;
+) -> (Option<String>, bool) {
+    let Some(status) = status else {
+        return (None, false);
+    };
     let mut id = format!(
         "{agent}-{}",
         sanitize_session_id(session.unwrap_or("session"))
@@ -43,10 +119,8 @@ fn hook_request(
         id.truncate(64);
     }
     if matches!(status, HookStatus::Ended) {
-        let mut map = Map::new();
-        map.insert("op".to_string(), Value::String("end".to_string()));
-        map.insert("id".to_string(), Value::String(id));
-        return serde_json::to_string(&Value::Object(map)).ok();
+        let req = EndHookRequest { op: "end", id: &id };
+        return (serde_json::to_string(&req).ok(), false);
     }
 
     let project = agent_hook_project_name(folder);
@@ -65,24 +139,17 @@ fn hook_request(
         HookStatus::Working | HookStatus::Ended => "working",
     };
 
-    let mut map = Map::new();
-    map.insert("op".to_string(), Value::String("set".to_string()));
-    map.insert("id".to_string(), Value::String(id));
-    map.insert("title".to_string(), Value::String(title));
-    if let Some(t) = clean_text(text, MAX_TEXT).filter(|s| !s.is_empty()) {
-        map.insert("text".to_string(), Value::String(t));
-    }
-    map.insert("icon".to_string(), Value::String(agent.to_string()));
-    map.insert("state".to_string(), Value::String(state_str.to_string()));
-    map.insert("phrase".to_string(), Value::String(phrase_str.to_string()));
-    if matches!(status, HookStatus::Working) {
-        map.insert("ttl".to_string(), json!(AGENT_WORKING_TTL_SECS));
-    }
-    serde_json::to_string(&Value::Object(map)).ok()
-}
-
-fn json_str<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
-    map.get(key).and_then(Value::as_str)
+    let req = SetHookRequest {
+        op: "set",
+        id: &id,
+        title: &title,
+        text: clean_text(text, MAX_TEXT).filter(|s| !s.is_empty()),
+        icon: agent,
+        state: state_str,
+        phrase: phrase_str,
+        ttl: matches!(status, HookStatus::Working).then_some(AGENT_WORKING_TTL_SECS),
+    };
+    (serde_json::to_string(&req).ok(), true)
 }
 
 pub fn translate_agent_hook(agent: &str, payload: Option<&str>) -> HookTranslation {
@@ -90,27 +157,30 @@ pub fn translate_agent_hook(agent: &str, payload: Option<&str>) -> HookTranslati
         Some(s) if !s.trim().is_empty() => s,
         _ => "{}",
     };
-    let Ok(doc) = serde_json::from_str::<Value>(raw) else {
+    let Ok(root) = serde_json::from_str::<RawHookPayload<'_>>(raw) else {
         return HookTranslation {
             request: None,
             output: None,
-        };
-    };
-    let Some(root) = doc.as_object() else {
-        return HookTranslation {
-            request: None,
-            output: None,
+            folder: None,
+            is_set: false,
         };
     };
 
-    let (request, output): (Option<String>, Option<&'static str>) = match agent {
+    let event_name = root.hook_event_name.as_deref();
+    let cwd = root.cwd.as_deref();
+    let (request, is_set, output, folder): (
+        Option<String>,
+        bool,
+        Option<&'static str>,
+        Option<String>,
+    ) = match agent {
         "claude" => {
-            let status = match json_str(root, "hook_event_name") {
+            let status = match event_name {
                 Some("UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure") => {
                     Some(HookStatus::Working)
                 }
                 Some("PermissionRequest") => Some(HookStatus::Permission),
-                Some("Notification") => match json_str(root, "notification_type") {
+                Some("Notification") => match root.notification_type.as_deref() {
                     Some("permission_prompt") => Some(HookStatus::Permission),
                     Some("idle_prompt") => Some(HookStatus::Waiting),
                     _ => None,
@@ -120,21 +190,18 @@ pub fn translate_agent_hook(agent: &str, payload: Option<&str>) -> HookTranslati
                 Some("SessionEnd") => Some(HookStatus::Ended),
                 _ => None,
             };
-            (
-                hook_request(
-                    "claude",
-                    "Claude Code",
-                    json_str(root, "session_id"),
-                    json_str(root, "cwd"),
-                    status,
-                    None,
-                ),
+            let (req, is_set) = hook_request(
+                "claude",
+                "Claude Code",
+                root.session_id.as_deref(),
+                cwd,
+                status,
                 None,
-            )
+            );
+            (req, is_set, None, cwd.map(str::to_string))
         }
         "cursor" => {
-            let name = json_str(root, "hook_event_name");
-            let status = match name {
+            let status = match event_name {
                 Some(
                     "beforeSubmitPrompt"
                     | "postToolUse"
@@ -143,7 +210,7 @@ pub fn translate_agent_hook(agent: &str, payload: Option<&str>) -> HookTranslati
                     | "afterMCPExecution"
                     | "afterFileEdit",
                 ) => Some(HookStatus::Working),
-                Some("stop") => match json_str(root, "status") {
+                Some("stop") => match root.status.as_deref() {
                     Some("completed") => Some(HookStatus::Done),
                     Some("error") => Some(HookStatus::Failed),
                     _ => Some(HookStatus::Ended),
@@ -152,69 +219,61 @@ pub fn translate_agent_hook(agent: &str, payload: Option<&str>) -> HookTranslati
                 _ => None,
             };
             let folder = root
-                .get("workspace_roots")
-                .and_then(Value::as_array)
+                .workspace_roots
+                .as_deref()
                 .and_then(|arr| arr.first())
-                .and_then(Value::as_str);
-            let output = match name {
+                .map(Cow::as_ref);
+            let output = match event_name {
                 Some("beforeSubmitPrompt") => Some("{\"continue\":true}"),
                 Some("stop") => Some("{}"),
                 _ => None,
             };
-            (
-                hook_request(
-                    "cursor",
-                    "Cursor",
-                    json_str(root, "conversation_id"),
-                    folder,
-                    status,
-                    None,
-                ),
-                output,
-            )
+            let (req, is_set) = hook_request(
+                "cursor",
+                "Cursor",
+                root.conversation_id.as_deref(),
+                folder,
+                status,
+                None,
+            );
+            (req, is_set, output, folder.map(str::to_string))
         }
         "codex" => {
-            if json_str(root, "type") == Some("agent-turn-complete") {
-                (
-                    hook_request(
-                        "codex",
-                        "Codex",
-                        json_str(root, "thread-id"),
-                        json_str(root, "cwd"),
-                        Some(HookStatus::Done),
-                        None,
-                    ),
+            if root.event_type.as_deref() == Some("agent-turn-complete") {
+                let (req, is_set) = hook_request(
+                    "codex",
+                    "Codex",
+                    root.thread_id.as_deref(),
+                    cwd,
+                    Some(HookStatus::Done),
                     None,
-                )
+                );
+                (req, is_set, None, cwd.map(str::to_string))
             } else {
-                let name = json_str(root, "hook_event_name");
-                let status = match name {
+                let status = match event_name {
                     Some("UserPromptSubmit" | "PostToolUse") => Some(HookStatus::Working),
                     Some("PermissionRequest") => Some(HookStatus::Permission),
                     Some("Stop") => Some(HookStatus::Done),
                     Some("Interrupt" | "SessionEnd") => Some(HookStatus::Ended),
                     _ => None,
                 };
-                let output = match name {
+                let output = match event_name {
                     Some("Stop" | "Interrupt") => Some("{}"),
                     _ => None,
                 };
-                (
-                    hook_request(
-                        "codex",
-                        "Codex",
-                        json_str(root, "session_id"),
-                        json_str(root, "cwd"),
-                        status,
-                        None,
-                    ),
-                    output,
-                )
+                let (req, is_set) = hook_request(
+                    "codex",
+                    "Codex",
+                    root.session_id.as_deref(),
+                    cwd,
+                    status,
+                    None,
+                );
+                (req, is_set, output, cwd.map(str::to_string))
             }
         }
         "copilot" => {
-            let name = json_str(root, "hook_event_name");
-            let status = match name {
+            let status = match event_name {
                 Some(
                     "SessionStart"
                     | "sessionStart"
@@ -234,15 +293,21 @@ pub fn translate_agent_hook(agent: &str, payload: Option<&str>) -> HookTranslati
                 Some("SessionEnd" | "sessionEnd") => Some(HookStatus::Ended),
                 _ => None,
             };
-            let live_text: Option<String> = match name {
-                Some("UserPromptSubmit" | "userPromptSubmitted") => json_str(root, "prompt")
+            let live_text: Option<String> = match event_name {
+                Some("UserPromptSubmit" | "userPromptSubmitted") => root
+                    .prompt
+                    .as_deref()
                     .and_then(|p| clean_text(Some(p), 48))
                     .filter(|s| !s.is_empty())
                     .or_else(|| Some("Prompting".to_string())),
-                Some("PreToolUse" | "preToolUse") => json_str(root, "tool_name")
+                Some("PreToolUse" | "preToolUse") => root
+                    .tool_name
+                    .as_deref()
                     .and_then(|t| clean_text(Some(t), 40))
                     .map(|t| format!("Using {t}")),
-                Some("PostToolUse" | "postToolUse") => json_str(root, "tool_name")
+                Some("PostToolUse" | "postToolUse") => root
+                    .tool_name
+                    .as_deref()
                     .and_then(|t| clean_text(Some(t), 40))
                     .map(|t| format!("Ran {t}")),
                 Some("SubagentStart") => Some("Running subagent".to_string()),
@@ -250,23 +315,119 @@ pub fn translate_agent_hook(agent: &str, payload: Option<&str>) -> HookTranslati
                 Some("SessionStart" | "sessionStart") => Some("Session started".to_string()),
                 _ => None,
             };
-            let session = json_str(root, "session_id").or_else(|| json_str(root, "sessionId"));
-            (
-                hook_request(
-                    "copilot",
-                    "GitHub Copilot",
-                    session,
-                    json_str(root, "cwd"),
-                    status,
-                    live_text.as_deref(),
-                ),
-                None,
-            )
+            let session = root
+                .session_id
+                .as_deref()
+                .or(root.session_id_camel.as_deref());
+            let (req, is_set) = hook_request(
+                "copilot",
+                "GitHub Copilot",
+                session,
+                cwd,
+                status,
+                live_text.as_deref(),
+            );
+            (req, is_set, None, cwd.map(str::to_string))
         }
-        _ => (None, None),
+        "antigravity" => {
+            let agy_event = root.hook_event_name_camel.as_deref().or(event_name);
+            let error_text = root
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let status = match agy_event {
+                Some(
+                    "SessionStart" | "PreInvocation" | "PostInvocation" | "PreToolUse"
+                    | "PostToolUse",
+                ) => Some(HookStatus::Working),
+                Some("Stop") => match root.termination_reason.as_deref() {
+                    Some("ERROR") => Some(HookStatus::Failed),
+                    Some("USER_CANCELED") => Some(HookStatus::Ended),
+                    _ if error_text.is_some() => Some(HookStatus::Failed),
+                    _ => Some(HookStatus::Done),
+                },
+                _ => None,
+            };
+            let tool_name = root
+                .tool_call
+                .as_ref()
+                .and_then(|t| t.name.as_deref())
+                .or(root.tool_name.as_deref());
+            let live_text: Option<String> = match agy_event {
+                Some("SessionStart") => Some("Session started".to_string()),
+                Some("PreInvocation") => {
+                    if root.invocation_num.unwrap_or(0) == 0 {
+                        root.last_user_input
+                            .as_deref()
+                            .and_then(|p| clean_text(Some(p), 48))
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| Some("Thinking".to_string()))
+                    } else {
+                        Some("Thinking".to_string())
+                    }
+                }
+                Some("PreToolUse") => tool_name
+                    .and_then(|t| clean_text(Some(t), 40))
+                    .filter(|s| !s.is_empty())
+                    .map(|t| format!("Using {t}")),
+                Some("PostToolUse") => {
+                    let clean_tool = tool_name
+                        .and_then(|t| clean_text(Some(t), 40))
+                        .filter(|s| !s.is_empty());
+                    if error_text.is_some() {
+                        Some(match clean_tool {
+                            Some(t) => format!("Tool error: {t}"),
+                            None => "Tool error".to_string(),
+                        })
+                    } else {
+                        clean_tool.map(|t| format!("Ran {t}"))
+                    }
+                }
+                Some("Stop") if matches!(status, Some(HookStatus::Failed)) => {
+                    error_text.and_then(|e| clean_text(Some(e), 48))
+                }
+                _ => None,
+            };
+            let output = match agy_event {
+                Some("PreToolUse") => Some("{\"decision\":\"allow\"}"),
+                Some("Stop") => Some("{\"decision\":\"stop\"}"),
+                Some("SessionStart" | "PreInvocation" | "PostInvocation" | "PostToolUse") => {
+                    Some("{}")
+                }
+                _ => None,
+            };
+            let session = root
+                .conversation_id_camel
+                .as_deref()
+                .or(root.conversation_id.as_deref())
+                .or(root.session_id.as_deref())
+                .or(root.session_id_camel.as_deref());
+            let folder = cwd.filter(|s| !s.trim().is_empty()).or_else(|| {
+                root.workspace_paths
+                    .as_deref()
+                    .and_then(|arr| arr.first())
+                    .map(Cow::as_ref)
+            });
+            let (req, is_set) = hook_request(
+                "antigravity",
+                "Antigravity",
+                session,
+                folder,
+                status,
+                live_text.as_deref(),
+            );
+            (req, is_set, output, folder.map(str::to_string))
+        }
+        _ => (None, false, None, None),
     };
 
-    HookTranslation { request, output }
+    HookTranslation {
+        request,
+        output,
+        folder,
+        is_set,
+    }
 }
 
 pub fn agent_hook_setup(agent: &str) -> Option<&'static str> {
@@ -330,6 +491,18 @@ pub fn agent_hook_setup(agent: &str) -> Option<&'static str> {
             "    \"Stop\":             [{ \"type\": \"command\", \"command\": \"mochi-cli hook copilot\", \"timeout\": 5 }],\r\n",
             "    \"ErrorOccurred\":    [{ \"type\": \"command\", \"command\": \"mochi-cli hook copilot\", \"timeout\": 5 }],\r\n",
             "    \"SessionEnd\":       [{ \"type\": \"command\", \"command\": \"mochi-cli hook copilot\", \"timeout\": 2 }]\r\n",
+            "  }\r\n",
+            "}"
+        ),
+        "antigravity" => concat!(
+            "Save as %USERPROFILE%\\.gemini\\config\\hooks.json (merge with what's there, or .agents\\hooks.json in a workspace):\r\n",
+            "{\r\n",
+            "  \"mochi\": {\r\n",
+            "    \"SessionStart\":  [{ \"type\": \"command\", \"command\": \"mochi-cli hook antigravity\", \"timeout\": 5 }],\r\n",
+            "    \"PreInvocation\": [{ \"type\": \"command\", \"command\": \"mochi-cli hook antigravity\", \"timeout\": 5 }],\r\n",
+            "    \"PreToolUse\":    [{ \"matcher\": \"*\", \"hooks\": [{ \"type\": \"command\", \"command\": \"mochi-cli hook antigravity\", \"timeout\": 5 }] }],\r\n",
+            "    \"PostToolUse\":   [{ \"matcher\": \"*\", \"hooks\": [{ \"type\": \"command\", \"command\": \"mochi-cli hook antigravity\", \"timeout\": 5 }] }],\r\n",
+            "    \"Stop\":          [{ \"type\": \"command\", \"command\": \"mochi-cli hook antigravity\", \"timeout\": 5 }]\r\n",
             "  }\r\n",
             "}"
         ),

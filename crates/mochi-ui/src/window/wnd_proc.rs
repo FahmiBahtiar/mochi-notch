@@ -30,8 +30,9 @@ use super::input::{
     handle_wm_timer,
 };
 use super::present::{
-    hit_target_at, is_ole_drag_active, refresh_display_cache, render_and_present,
-    schedule_click_through_sync, sync_click_through, update_main_timer,
+    cursor_in_live_notch_bounds, hit_target_at, hit_target_for_click, hits_current,
+    is_ole_drag_active, refresh_display_cache, render_and_present, schedule_click_through_sync,
+    sync_click_through, update_main_timer,
 };
 use super::services::{drain_bg_events, spawn_update_check, spawn_update_install};
 use super::tray::{apply_capture_exclusion, remove_tray_icon, show_tray_menu, update_hotkeys};
@@ -181,7 +182,10 @@ pub(super) unsafe extern "system" fn notch_wnd_proc(
             if was_approaching && let Ok(mut app) = host.app.try_borrow_mut() {
                 app.clear_drag_approach(Some(&host.factories));
             }
-            if hit_target_at(&host, x, y) == HoverTarget::None {
+            let capture = hit_target_at(&host, x, y) != HoverTarget::None
+                || (!hits_current(&host)
+                    && cursor_in_live_notch_bounds(x, y, win_w, notch_w, notch_h));
+            if !capture {
                 schedule_click_through_sync(&mut host);
                 LRESULT(HTTRANSPARENT as isize)
             } else {
@@ -342,7 +346,7 @@ pub(super) unsafe extern "system" fn notch_wnd_proc(
                 let scale = host.last_scale.max(0.5) as f32;
                 let x = ((lparam.0 & 0xFFFF) as i16) as f32 / scale;
                 let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / scale;
-                hit_target_at(&host, x, y) != HoverTarget::None
+                hit_target_for_click(&host, x, y) != HoverTarget::None
             });
             if show_menu {
                 show_tray_menu(&host_rc);
@@ -464,13 +468,19 @@ pub(super) unsafe extern "system" fn notch_wnd_proc(
         }
         WM_DESTROY => {
             if let Ok(mut host) = host_rc.try_borrow_mut() {
-                if let Ok(app) = host.app.try_borrow() {
+                if let Ok(mut app) = host.app.try_borrow_mut() {
                     app.stop_flag.store(true, Ordering::Relaxed);
                     app.online_sync.1.notify_all();
+                    app.media_service = None;
+                    app.audio_service = None;
+                    app.action_service = None;
+                    app.sysinfo_service = None;
                     if app.bench.is_none() {
-                        app.store.save_now();
+                        app.store.save_sync();
                     }
                 }
+                host._watchers.clear();
+                host._pipe = None;
                 remove_tray_icon(&mut host);
                 // SAFETY: Revoking OLE drop target, clipboard listener, session notifications, killing timers, and unregistering hotkeys.
                 unsafe {

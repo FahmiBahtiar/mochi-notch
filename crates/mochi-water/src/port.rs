@@ -16,8 +16,12 @@ pub fn today_ml(water: &WaterData, day_key: &str) -> i32 {
 
 pub fn add_water(water: &mut WaterData, day_key: &str, ml: i32, now_iso: &str) -> WaterAddOutcome {
     let before = today_ml(water, day_key);
-    let today = (before + ml).max(0);
-    water.days.insert(day_key.to_string(), today);
+    let today = before.saturating_add(ml).max(0);
+    if let Some(slot) = water.days.get_mut(day_key) {
+        *slot = today;
+    } else {
+        water.days.insert(day_key.to_string(), today);
+    }
     if ml > 0 {
         water.last_drink = Some(now_iso.to_string());
     }

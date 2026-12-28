@@ -8,8 +8,8 @@ publish.workspace = true
 description = "Weather report parsing, geocoding place parsing, and coordinate rounding for Mochi"
 
 [dependencies]
-chrono = "0.4"
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+serde_json = "1"
 
 [lints]
 workspace = true

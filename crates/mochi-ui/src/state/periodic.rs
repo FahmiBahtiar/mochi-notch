@@ -9,13 +9,17 @@ use mochi_winrt::paths::Glyphs;
 use crate::d2d::D2dFactories;
 use crate::features::focus::state::{FocusState, focus_notice_to_hud};
 
-use super::{AwayItem, AwayReport, HoverTarget, NotchApp};
+use super::{AwayItem, AwayReport, HoverTarget, NotchApp, NotchPage};
 
 impl NotchApp {
     pub fn poll_periodic(&mut self, factories: Option<&D2dFactories>) {
         let now_inst = Instant::now();
         let now_local = Local::now().naive_local();
-        if self.expanded && now_local.second() != self.last_clock_sec {
+        let needs_sec_tick = self.expanded
+            && (self.page == NotchPage::Pray
+                || (self.page == NotchPage::Media
+                    && self.media_state.as_ref().is_some_and(|m| m.is_playing)));
+        if needs_sec_tick && now_local.second() != self.last_clock_sec {
             self.last_clock_sec = now_local.second();
             self.dirty = true;
         }

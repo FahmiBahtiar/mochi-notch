@@ -8,11 +8,11 @@ use std::sync::LazyLock;
 use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use regex::Regex;
 
-static TRAILING_TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
+static TRAILING_TIME_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
         r"(?i)^(.*?)\s+(?:(?:(?:at|pukul|jam)\s+)?(\d{1,2})(?:(?::|h)(\d{2})|(?::(\d{2}))?\s?([ap])\.?m\.?)|(?:pukul|jam)\s+(\d{1,2})(?:\.(\d{2}))?h?)$",
     )
-    .expect("valid regex")
+    .ok()
 });
 
 pub fn parse_dt(s: &str) -> Option<NaiveDateTime> {
@@ -104,7 +104,8 @@ pub fn parse_task_input(raw: &str, now: NaiveDateTime) -> ParsedTaskInput {
             due: None,
         };
     }
-    if let Some(caps) = TRAILING_TIME_RE.captures(trimmed)
+    if let Some(re) = TRAILING_TIME_RE.as_ref()
+        && let Some(caps) = re.captures(trimmed)
         && let Some(time) = time_of_day(&caps)
     {
         let text = caps.get(1).map_or("", |m| m.as_str()).trim().to_string();
@@ -139,13 +140,13 @@ pub fn apply_remote_tasks(
     pending_deletes: &[String],
 ) -> Vec<MergedTask> {
     let pending: HashSet<&str> = pending_deletes.iter().map(String::as_str).collect();
-    let mut by_id: HashMap<&str, &RemoteTaskInput> = HashMap::new();
+    let mut by_id: HashMap<&str, &RemoteTaskInput> = HashMap::with_capacity(remote.len());
     for r in remote {
         by_id.entry(r.id.as_str()).or_insert(r);
     }
 
-    let mut known: HashSet<String> = HashSet::new();
-    let mut kept: Vec<MergedTask> = Vec::with_capacity(local.len());
+    let mut known: HashSet<String> = HashSet::with_capacity(local.len() + remote.len());
+    let mut kept: Vec<MergedTask> = Vec::with_capacity(local.len() + remote.len());
     for item in local {
         let mut merged = MergedTask {
             id: Some(item.id),
@@ -157,16 +158,16 @@ pub fn apply_remote_tasks(
             google_id: item.google_id,
             dirty: item.dirty,
         };
-        let Some(gid) = merged.google_id.clone() else {
+        let Some(gid) = merged.google_id.as_deref() else {
             kept.push(merged);
             continue;
         };
-        known.insert(gid.clone());
+        known.insert(gid.to_string());
         if merged.dirty {
             kept.push(merged);
             continue;
         }
-        let Some(rt) = by_id.get(gid.as_str()) else {
+        let Some(rt) = by_id.get(gid) else {
             continue;
         };
         merged.text = rt.title.clone();
@@ -194,9 +195,8 @@ pub fn apply_remote_tasks(
         kept.push(merged);
     }
 
-    let mut ordered: Vec<MergedTask> = kept.iter().filter(|t| !t.done).cloned().collect();
-    ordered.extend(kept.into_iter().filter(|t| t.done));
-    ordered
+    kept.sort_by_key(|t| t.done);
+    kept
 }
 
 #[cfg(test)]

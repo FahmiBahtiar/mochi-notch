@@ -12,7 +12,6 @@ name = "mochi-cli"
 path = "src/main.rs"
 
 [dependencies]
-clap = "4"
 serde_json = "1"
 mochi-activities = { path = "../../crates/mochi-activities" }
 

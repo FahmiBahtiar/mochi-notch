@@ -18,18 +18,41 @@ on:
           - major
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
+  verify:
     if: github.event_name != 'push' || github.ref_type == 'tag'
     runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --all-targets --locked
+      - run: cargo test --workspace --doc --locked
+
+  release:
+    needs: verify
+    if: github.event_name != 'push' || github.ref_type == 'tag'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,15 +64,23 @@ jobs:
       - name: Determine release version
         id: ver
         shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          BUMP_INPUT: ${{ inputs.bump }}
         run: |
           $ErrorActionPreference = "Stop"
-          $refType = "${{ github.ref_type }}"
-          $refName = "${{ github.ref_name }}"
-          $eventName = "${{ github.event_name }}"
-          $bumpInput = "${{ inputs.bump }}"
+          $refType = $env:REF_TYPE
+          $refName = $env:REF_NAME
+          $eventName = $env:EVENT_NAME
+          $bumpInput = $env:BUMP_INPUT
 
           if ($refType -eq "tag") {
-            $ver = $refName.TrimStart('v', 'V')
+            if ($refName -notmatch '^[vV](\d+\.\d+\.\d+)$') {
+              throw "Release tag '$refName' must match vX.Y.Z"
+            }
+            $ver = $Matches[1]
             "should_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             "tag=$refName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -111,9 +142,14 @@ jobs:
       - name: Bump Cargo version
         if: steps.ver.outputs.should_release == 'true' && steps.ver.outputs.needs_bump == 'true'
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
-          $ver = "${{ steps.ver.outputs.version }}"
+          $ver = $env:RELEASE_VERSION
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid release version '$ver'"
+          }
           $raw = [System.IO.File]::ReadAllText((Resolve-Path "Cargo.toml").Path)
           $updated = [regex]::Replace(
             $raw,
@@ -132,14 +168,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: steps.ver.outputs.should_release == 'true'
 
-      - name: Run tests
-        if: steps.ver.outputs.should_release == 'true'
-        run: cargo test --workspace --all-targets
-
       - name: Install Inno Setup 6
         if: steps.ver.outputs.should_release == 'true'
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $paths = @(
             (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
             (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
@@ -151,24 +184,32 @@ jobs:
             } else {
               winget install --id JRSoftware.InnoSetup --silent --accept-package-agreements --accept-source-agreements
             }
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup 6 installation failed (exit $LASTEXITCODE)" }
           }
 
       - name: Build installer
         if: steps.ver.outputs.should_release == 'true'
         shell: pwsh
         env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
           MOCHI_GOOGLE_CLIENT_ID: ${{ secrets.MOCHI_GOOGLE_CLIENT_ID }}
           MOCHI_GOOGLE_CLIENT_SECRET: ${{ secrets.MOCHI_GOOGLE_CLIENT_SECRET }}
         run: |
-          ./tools/build-installer.ps1 -Version "${{ steps.ver.outputs.version }}"
+          $ErrorActionPreference = "Stop"
+          ./tools/build-installer.ps1 -Version $env:RELEASE_VERSION
 
       - name: Commit version bump and push tag
         if: steps.ver.outputs.should_release == 'true' && steps.ver.outputs.create_tag == 'true'
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+          NEEDS_BUMP: ${{ steps.ver.outputs.needs_bump }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = "${{ steps.ver.outputs.tag }}"
-          $needsBump = "${{ steps.ver.outputs.needs_bump }}" -eq "true"
+          $tag = $env:RELEASE_TAG
+          $needsBump = $env:NEEDS_BUMP -eq "true"
+          $headSha = $env:HEAD_SHA
           if ($needsBump) {
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -182,10 +223,10 @@ jobs:
             if ($pushExit -ne 0) {
               git fetch origin main
               $remoteSha = (git rev-parse origin/main).Trim()
-              if ($remoteSha -ne "${{ github.sha }}") {
+              if ($remoteSha -ne $headSha) {
                 throw "origin/main moved to $remoteSha during release build; aborting so the newer run can release."
               }
-              Write-Warning "Could not push version bump commit to main (likely branch protection); tagging ${{ github.sha }} instead."
+              Write-Warning "Could not push version bump commit to main (likely branch protection); tagging $headSha instead."
               git reset --hard origin/main
             }
           }

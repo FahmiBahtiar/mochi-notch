@@ -1,6 +1,6 @@
 use std::ffi::c_void;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -51,6 +51,19 @@ impl Drop for EventHandle {
     }
 }
 
+struct LocalSdGuard(PSECURITY_DESCRIPTOR);
+
+impl Drop for LocalSdGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: `self.0.0` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.0.0)));
+            }
+        }
+    }
+}
+
 pub struct ActivityPipe {
     stop: Arc<AtomicBool>,
     stop_event: Arc<EventHandle>,
@@ -76,12 +89,15 @@ impl ActivityPipe {
             .name("mochi-pipe".to_string())
             .stack_size(256 * 1024)
             .spawn(move || {
-                let Some(pipe_name) = pipe_name_override.or_else(default_pipe_name) else {
+                let Some(sid) = current_user_sid_string() else {
                     return;
                 };
-                let Some(sddl_str) = current_user_sddl() else {
+                let Some(pipe_name) =
+                    pipe_name_override.or_else(|| default_pipe_name_for_sid(&sid))
+                else {
                     return;
                 };
+                let sddl_str = format!("D:(D;;GA;;;NU)(A;;GA;;;{sid})");
                 // SAFETY: Creating manual-reset event for overlapped ConnectNamedPipe.
                 let Ok(raw_conn_ev) = (unsafe { CreateEventW(None, true, false, None) }) else {
                     return;
@@ -89,26 +105,71 @@ impl ActivityPipe {
                 let conn_ev = EventHandle(raw_conn_ev);
                 let full = to_wide(&format!("\\\\.\\pipe\\{pipe_name}"));
                 let wsddl = to_wide(&sddl_str);
-                let active_clients = Arc::new(AtomicUsize::new(0));
-                const MAX_PIPE_CLIENTS: usize = 16;
+                let mut sd = PSECURITY_DESCRIPTOR::default();
+                // SAFETY: Converting SDDL once before accept loop; freed via `LocalSdGuard` on exit.
+                if unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        PCWSTR(wsddl.as_ptr()),
+                        SDDL_REVISION_1,
+                        &raw mut sd,
+                        None,
+                    )
+                }
+                .is_err()
+                    || sd.0.is_null()
+                {
+                    return;
+                }
+                let _sd_guard = LocalSdGuard(sd);
+
+                // Fixed 2-worker pool with reusable OVERLAPPED events and 4 KiB read buffers,
+                // avoiding per-hook OS thread creation and kernel event churn.
+                const WORKER_COUNT: usize = 2;
+                let (job_tx, job_rx) = mpsc::sync_channel::<usize>(16);
+                let shared_rx = Arc::new(Mutex::new(job_rx));
+                let mut workers = Vec::with_capacity(WORKER_COUNT);
+                for idx in 0..WORKER_COUNT {
+                    let rx = Arc::clone(&shared_rx);
+                    let h = Arc::clone(&handler);
+                    if let Ok(jh) = std::thread::Builder::new()
+                        .name(format!("mochi-pipe-w{idx}"))
+                        .stack_size(256 * 1024)
+                        .spawn(move || {
+                            // SAFETY: Reusable manual-reset event for this worker's overlapped I/O.
+                            let Ok(raw_ev) = (unsafe { CreateEventW(None, true, false, None) })
+                            else {
+                                return;
+                            };
+                            let io_ev = EventHandle(raw_ev);
+                            let mut buf = vec![0u8; 4097];
+                            loop {
+                                let raw_pipe = {
+                                    let Ok(guard) = rx.lock() else {
+                                        break;
+                                    };
+                                    match guard.recv() {
+                                        Ok(p) => p,
+                                        Err(_) => break,
+                                    }
+                                };
+                                let p = HANDLE(raw_pipe as *mut c_void);
+                                serve_pipe_client(p, io_ev.0, &mut buf, &*h);
+                                // SAFETY: Disconnecting and closing client pipe handle.
+                                unsafe {
+                                    let _ = FlushFileBuffers(p);
+                                    let _ = DisconnectNamedPipe(p);
+                                    let _ = CloseHandle(p);
+                                }
+                            }
+                        })
+                    {
+                        workers.push(jh);
+                    }
+                }
+
                 let mut first_instance = true;
 
                 while !stop_bg.load(Ordering::Relaxed) {
-                    let mut sd = PSECURITY_DESCRIPTOR::default();
-                    // SAFETY: Converting SDDL string to security descriptor; freed with LocalFree.
-                    if unsafe {
-                        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                            PCWSTR(wsddl.as_ptr()),
-                            SDDL_REVISION_1,
-                            &raw mut sd,
-                            None,
-                        )
-                    }
-                    .is_err()
-                        || sd.0.is_null()
-                    {
-                        return;
-                    }
                     let sa = SECURITY_ATTRIBUTES {
                         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                         lpSecurityDescriptor: sd.0,
@@ -135,10 +196,6 @@ impl ActivityPipe {
                             Some(&raw const sa),
                         )
                     };
-                    // SAFETY: `sd.0` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
-                    unsafe {
-                        let _ = LocalFree(Some(HLOCAL(sd.0)));
-                    }
                     if pipe == INVALID_HANDLE_VALUE {
                         std::thread::sleep(Duration::from_millis(250));
                         continue;
@@ -167,9 +224,17 @@ impl ActivityPipe {
                             // SAFETY: Waiting for either client connection or stop signal.
                             let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
                             if wait != WAIT_OBJECT_0 || stop_bg.load(Ordering::Relaxed) {
-                                // SAFETY: Canceling pending overlapped ConnectNamedPipe before closing handle.
+                                let mut dummy = 0u32;
+                                // SAFETY: Canceling pending overlapped ConnectNamedPipe and waiting
+                                // synchronously for completion before `ov` leaves the stack.
                                 unsafe {
                                     let _ = CancelIoEx(pipe, Some(&raw const ov));
+                                    let _ = GetOverlappedResult(
+                                        pipe,
+                                        &raw const ov,
+                                        &raw mut dummy,
+                                        true,
+                                    );
                                     let _ = CloseHandle(pipe);
                                 }
                                 break;
@@ -191,48 +256,18 @@ impl ActivityPipe {
                         }
                         continue;
                     }
-                    if active_clients.load(Ordering::Acquire) >= MAX_PIPE_CLIENTS {
-                        // SAFETY: Rejecting excess concurrent client to prevent thread exhaustion.
+                    if job_tx.try_send(pipe.0 as usize).is_err() {
+                        // SAFETY: Rejecting excess concurrent client when worker queue is saturated.
                         unsafe {
                             let _ = DisconnectNamedPipe(pipe);
                             let _ = CloseHandle(pipe);
                         }
                         std::thread::sleep(Duration::from_millis(25));
-                        continue;
                     }
-                    active_clients.fetch_add(1, Ordering::AcqRel);
-                    let clients_ref = Arc::clone(&active_clients);
-                    let h = Arc::clone(&handler);
-                    let raw_pipe = pipe.0 as usize;
-                    if std::thread::Builder::new()
-                        .name("mochi-pipe-client".to_string())
-                        .stack_size(256 * 1024)
-                        .spawn(move || {
-                            struct ClientGuard(Arc<AtomicUsize>);
-                            impl Drop for ClientGuard {
-                                fn drop(&mut self) {
-                                    self.0.fetch_sub(1, Ordering::AcqRel);
-                                }
-                            }
-                            let _guard = ClientGuard(clients_ref);
-                            let p = HANDLE(raw_pipe as *mut c_void);
-                            serve_pipe_client(p, &*h);
-                            // SAFETY: Disconnecting and closing client pipe handle.
-                            unsafe {
-                                let _ = FlushFileBuffers(p);
-                                let _ = DisconnectNamedPipe(p);
-                                let _ = CloseHandle(p);
-                            }
-                        })
-                        .is_err()
-                    {
-                        active_clients.fetch_sub(1, Ordering::AcqRel);
-                        // SAFETY: Closing pipe handle if thread spawn failed.
-                        unsafe {
-                            let _ = DisconnectNamedPipe(pipe);
-                            let _ = CloseHandle(pipe);
-                        }
-                    }
+                }
+                drop(job_tx);
+                for w in workers {
+                    let _ = w.join();
                 }
             })
             .ok();
@@ -263,21 +298,20 @@ impl Drop for ActivityPipe {
     }
 }
 
-fn serve_pipe_client(pipe: HANDLE, handler: &dyn Fn(String) -> String) {
-    // SAFETY: Creating manual-reset event for overlapped client I/O.
-    let Ok(raw_ev) = (unsafe { CreateEventW(None, true, false, None) }) else {
-        return;
-    };
-    let io_ev = EventHandle(raw_ev);
-    let mut buf = vec![0u8; 4097];
+fn serve_pipe_client(
+    pipe: HANDLE,
+    io_ev: HANDLE,
+    buf: &mut [u8],
+    handler: &dyn Fn(String) -> String,
+) {
     let mut len = 0usize;
     while len < buf.len() {
         // SAFETY: Resetting event before overlapped ReadFile.
         unsafe {
-            let _ = ResetEvent(io_ev.0);
+            let _ = ResetEvent(io_ev);
         }
         let mut ov = OVERLAPPED {
-            hEvent: io_ev.0,
+            hEvent: io_ev,
             ..Default::default()
         };
         let mut read = 0u32;
@@ -295,10 +329,13 @@ fn serve_pipe_client(pipe: HANDLE, handler: &dyn Fn(String) -> String) {
             let err = unsafe { GetLastError() };
             if err == ERROR_IO_PENDING {
                 // SAFETY: Waiting up to 2s for client request bytes.
-                if unsafe { WaitForSingleObject(io_ev.0, 2000) } != WAIT_OBJECT_0 {
-                    // SAFETY: Canceling timed-out overlapped ReadFile.
+                if unsafe { WaitForSingleObject(io_ev, 2000) } != WAIT_OBJECT_0 {
+                    let mut dummy = 0u32;
+                    // SAFETY: Canceling timed-out overlapped ReadFile and waiting synchronously
+                    // for kernel completion before `ov` and `buf` are dropped.
                     unsafe {
                         let _ = CancelIoEx(pipe, Some(&raw const ov));
+                        let _ = GetOverlappedResult(pipe, &raw const ov, &raw mut dummy, true);
                     }
                     break;
                 }
@@ -343,26 +380,30 @@ fn serve_pipe_client(pipe: HANDLE, handler: &dyn Fn(String) -> String) {
     out.push(b'\n');
     // SAFETY: Resetting event before overlapped WriteFile.
     unsafe {
-        let _ = ResetEvent(io_ev.0);
+        let _ = ResetEvent(io_ev);
     }
     let mut ov = OVERLAPPED {
-        hEvent: io_ev.0,
+        hEvent: io_ev,
         ..Default::default()
     };
     let mut written = 0u32;
     // SAFETY: `pipe` is valid and `out` is readable.
     let wok = unsafe { WriteFile(pipe, Some(&out), Some(&raw mut written), Some(&raw mut ov)) };
+    // SAFETY: `GetLastError` reads the thread-local Win32 error code from `WriteFile`.
     if wok.is_err() && unsafe { GetLastError() } == ERROR_IO_PENDING {
         // SAFETY: Waiting up to 2s for overlapped WriteFile completion.
-        if unsafe { WaitForSingleObject(io_ev.0, 2000) } == WAIT_OBJECT_0 {
+        if unsafe { WaitForSingleObject(io_ev, 2000) } == WAIT_OBJECT_0 {
             // SAFETY: Completing overlapped WriteFile.
             unsafe {
                 let _ = GetOverlappedResult(pipe, &raw const ov, &raw mut written, false);
             }
         } else {
-            // SAFETY: Canceling timed-out overlapped WriteFile.
+            let mut dummy = 0u32;
+            // SAFETY: Canceling timed-out overlapped WriteFile and waiting synchronously for
+            // completion before `ov` and `out` leave scope.
             unsafe {
                 let _ = CancelIoEx(pipe, Some(&raw const ov));
+                let _ = GetOverlappedResult(pipe, &raw const ov, &raw mut dummy, true);
             }
         }
     }
@@ -420,19 +461,13 @@ fn current_user_sid_string() -> Option<String> {
     s
 }
 
-fn default_pipe_name() -> Option<String> {
-    let sid = current_user_sid_string()?;
+fn default_pipe_name_for_sid(sid: &str) -> Option<String> {
     let mut session_id = 0u32;
     // SAFETY: Querying session ID of current process.
     if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &raw mut session_id) }.is_err() {
         return None;
     }
     Some(format!("Mochi.{sid}.{session_id}"))
-}
-
-fn current_user_sddl() -> Option<String> {
-    let sid = current_user_sid_string()?;
-    Some(format!("D:(D;;GA;;;NU)(A;;GA;;;{sid})"))
 }
 
 #[cfg(test)]

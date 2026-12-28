@@ -68,8 +68,14 @@ impl PlayerChoice {
     }
 
     pub fn seen(&mut self, id: &str, playing: bool) -> bool {
-        let started = playing && self.playing.get(id).copied() == Some(false);
-        self.playing.insert(id.to_string(), playing);
+        let started = if let Some(slot) = self.playing.get_mut(id) {
+            let was_stopped = !*slot;
+            *slot = playing;
+            playing && was_stopped
+        } else {
+            self.playing.insert(id.to_string(), playing);
+            false
+        };
         if !started {
             return false;
         }
@@ -177,17 +183,19 @@ pub fn extract_accent_color(bgra_pixels: &[u8]) -> RgbColor {
     if bgra_pixels.len() < 4 {
         return RgbColor::DEFAULT_ACCENT;
     }
-    let count = bgra_pixels.len() - (bgra_pixels.len() % 4);
     let mut r = 0.0;
     let mut g = 0.0;
     let mut b = 0.0;
     let mut total = 0.0;
-    for i in (0..count).step_by(4) {
-        let pb = f64::from(bgra_pixels[i]) / 255.0;
-        let pg = f64::from(bgra_pixels[i + 1]) / 255.0;
-        let pr = f64::from(bgra_pixels[i + 2]) / 255.0;
-        let (_, s, l) = to_hsl(pr, pg, pb);
-        let weight = 0.02 + s * (1.0 - (l - 0.5).abs() * 2.0);
+    for &[b_u8, g_u8, r_u8, _] in bgra_pixels.as_chunks::<4>().0 {
+        let pb = f64::from(b_u8) / 255.0;
+        let pg = f64::from(g_u8) / 255.0;
+        let pr = f64::from(r_u8) / 255.0;
+        let max = pr.max(pg.max(pb));
+        let min = pr.min(pg.min(pb));
+        let d = max - min;
+        // Algebraically identical to `0.02 + s * (1 - |2l - 1|)` without HSL division.
+        let weight = 0.02 + if d < 1e-6 { 0.0 } else { d };
         r += pr * weight;
         g += pg * weight;
         b += pb * weight;

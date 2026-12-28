@@ -125,13 +125,13 @@ impl D2dSurface {
         if y1 <= y0 {
             return None;
         }
-        let key: GlassGradientKey = (
-            y0.to_bits(),
-            y1.to_bits(),
-            pack_color(top),
-            pack_color(bottom),
-        );
+        let key: GlassGradientKey = (pack_color(top), pack_color(bottom));
         if let Some(b) = self.glass_cache.borrow_mut().get(&key) {
+            // SAFETY: `b` is a valid linear gradient brush owned by `self.rt`.
+            unsafe {
+                b.SetStartPoint(Vector2::new(0.0, y0));
+                b.SetEndPoint(Vector2::new(0.0, y1));
+            }
             return Some(b);
         }
         let stops = [

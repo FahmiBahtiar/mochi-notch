@@ -79,18 +79,18 @@ impl NotchApp {
         let Some(entry) = sched.prayers.get(idx) else {
             return;
         };
-        let key = entry.name.clone();
+        let key = entry.name;
         if let Some(pos) = self
             .store
             .data
             .settings
             .pray_muted
             .iter()
-            .position(|m| m.eq_ignore_ascii_case(&key))
+            .position(|m| m.eq_ignore_ascii_case(key))
         {
             self.store.data.settings.pray_muted.remove(pos);
         } else {
-            self.store.data.settings.pray_muted.push(key);
+            self.store.data.settings.pray_muted.push(key.to_string());
         }
         self.store_dirty_at = Some(Instant::now() + Duration::from_millis(500));
         self.dirty = true;
@@ -126,14 +126,14 @@ impl NotchApp {
         let date_key = now.date().format("%Y-%m-%d").to_string();
 
         for entry in &sched.prayers {
-            if self.is_prayer_muted(&entry.name) {
+            if self.is_prayer_muted(entry.name) {
                 continue;
             }
             let diff_secs = (now - entry.time).num_seconds();
             if (0..90).contains(&diff_secs) {
                 let tag = format!("{date_key}:{}:exact", entry.name);
                 if self.pray_sent_tags.insert(tag) {
-                    let headline = fmt1(s.pray_time_now, &entry.name);
+                    let headline = fmt1(s.pray_time_now, entry.name);
                     let hm = format_hm(entry.time);
                     let mut hud = HudMessage::new("\u{E708}", headline);
                     hud.value = Some(format!("{place} · {hm}"));
@@ -150,7 +150,7 @@ impl NotchApp {
                 if (0..60).contains(&pre_diff) {
                     let tag = format!("{date_key}:{}:pre", entry.name);
                     if self.pray_sent_tags.insert(tag) {
-                        let headline = fmt2(s.pray_time_soon, &entry.name, &pre_mins.to_string());
+                        let headline = fmt2(s.pray_time_soon, entry.name, &pre_mins.to_string());
                         let hm = format_hm(entry.time);
                         let mut hud = HudMessage::new("\u{E708}", headline);
                         hud.value = Some(format!("{place} · {hm}"));

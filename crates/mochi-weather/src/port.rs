@@ -56,9 +56,9 @@ pub struct ParsedWeatherReport {
 }
 
 pub fn parse_dt(s: &str) -> Option<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M")
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
-        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M"))
+        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f"))
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
         .or_else(|_| NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_time(NaiveTime::MIN)))
         .ok()
@@ -162,7 +162,7 @@ pub fn parse_weather_places(json_str: &str) -> Vec<WeatherPlace> {
     let Some(results) = root.get("results").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let mut places = Vec::new();
+    let mut places = Vec::with_capacity(results.len());
     for r in results {
         let (Some(lat), Some(lon), Some(name)) = (
             try_number(r, "latitude"),
@@ -171,17 +171,23 @@ pub fn parse_weather_places(json_str: &str) -> Vec<WeatherPlace> {
         ) else {
             continue;
         };
-        let parts: Vec<&str> = [
-            r.get("admin1").and_then(Value::as_str),
-            r.get("country").and_then(Value::as_str),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.is_empty())
-        .collect();
+        let admin1 = r
+            .get("admin1")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let country = r
+            .get("country")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let detail = match (admin1, country) {
+            (Some(a), Some(c)) => format!("{a}, {c}"),
+            (Some(a), None) => a.to_string(),
+            (None, Some(c)) => c.to_string(),
+            (None, None) => String::new(),
+        };
         places.push(WeatherPlace {
             name: name.to_string(),
-            detail: parts.join(", "),
+            detail,
             latitude: lat,
             longitude: lon,
         });

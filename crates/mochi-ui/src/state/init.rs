@@ -116,6 +116,8 @@ impl NotchApp {
                 s.damping_ratio = 0.82;
                 s
             }),
+            tab_active_widths: [76.0; TAB_COUNT],
+            tab_active_widths_key: None,
             tab_pill_x: {
                 let mut s = Spring::new(0.0, 0.1);
                 s.stiffness = 480.0;
@@ -268,7 +270,6 @@ impl NotchApp {
             weather_picker_open: false,
             weather_search_input: String::new(),
             weather_search_focused: false,
-            weather_anim_phase: 0.0,
 
             pray_schedule: None,
             pray_sent_tags: HashSet::new(),
@@ -276,7 +277,6 @@ impl NotchApp {
             pray_search_input: String::new(),
             pray_search_focused: false,
             pray_places: Vec::new(),
-            pray_anim_phase: 0.0,
 
             quick_actions: QuickActionsSnapshot::default(),
             action_slider_drag: None,
@@ -333,25 +333,6 @@ impl NotchApp {
             bench_cursor_px: None,
         };
 
-        if !cfg!(test) && app.bench.is_none() && app.shots_dir.is_none() {
-            let setup = mochi_winrt::agent_setup::AgentSetup::for_this_user();
-            if !app.store.data.settings.copilot_hooks_initialized
-                && app.store.data.settings.activities_enabled
-                && mochi_winrt::agent_setup::AgentSetup::has_cli()
-                && setup.status("copilot") == mochi_winrt::agent_setup::AgentStatus::Off
-            {
-                let _ = setup.set("copilot", true);
-                app.store.data.settings.copilot_hooks_initialized = true;
-                app.store.save_now();
-            } else if setup.status("copilot") == mochi_winrt::agent_setup::AgentStatus::On {
-                setup.upgrade_copilot_if_needed();
-            }
-            if setup.status("cursor") == mochi_winrt::agent_setup::AgentStatus::On {
-                setup.upgrade_cursor_if_needed();
-            }
-            app.copilot_hooks_on =
-                setup.status("copilot") == mochi_winrt::agent_setup::AgentStatus::On;
-        }
         app.load_shelf_from_store();
         app.load_clipboard_from_store();
         app.recompute_prayer_schedule();

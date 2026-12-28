@@ -93,6 +93,8 @@ pub struct NotchApp {
 
     // Tab dock & page slide
     pub tab_slot_w: [Spring; TAB_COUNT],
+    pub tab_active_widths: [f64; TAB_COUNT],
+    pub tab_active_widths_key: Option<(Language, bool)>,
     pub tab_pill_x: Spring,
     pub tab_pill_w: Spring,
     pub tab_hover_anim: [f64; TAB_COUNT],
@@ -244,7 +246,6 @@ pub struct NotchApp {
     pub weather_picker_open: bool,
     pub weather_search_input: String,
     pub weather_search_focused: bool,
-    pub weather_anim_phase: f64,
 
     pub pray_schedule: Option<PrayerSchedule>,
     pub pray_sent_tags: HashSet<String>,
@@ -252,7 +253,6 @@ pub struct NotchApp {
     pub pray_search_input: String,
     pub pray_search_focused: bool,
     pub pray_places: Vec<WeatherPlace>,
-    pub pray_anim_phase: f64,
 
     // Action & System tabs
     pub quick_actions: QuickActionsSnapshot,

@@ -79,7 +79,11 @@ impl EyeGazeController {
     }
 
     pub fn advance_idle(&mut self, dt_seconds: f64, cursor_screen_px: Option<(f64, f64)>) -> bool {
-        let dt = dt_seconds.clamp(0.0, 1.0);
+        let dt = if dt_seconds.is_finite() {
+            dt_seconds.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if let Some((mx, my)) = cursor_screen_px {
             if !self.has_mouse_sample {
                 self.last_mouse_x = mx;
@@ -128,7 +132,11 @@ impl EyeGazeController {
         cursor_local_offset_dip: Option<(f64, f64)>,
         sprite_y_in_window_dip: f64,
     ) {
-        let dt = dt_seconds.clamp(0.001, 0.1);
+        let dt = if dt_seconds.is_finite() {
+            dt_seconds.clamp(0.001, 0.1)
+        } else {
+            0.016
+        };
 
         if reduced_motion {
             self.norm_x = 0.0;
@@ -141,7 +149,8 @@ impl EyeGazeController {
         }
 
         if sleeping {
-            self.sleep_breath_phase += dt * 1.6;
+            self.sleep_breath_phase =
+                (self.sleep_breath_phase + dt * 1.6).rem_euclid(std::f64::consts::TAU);
             self.target_x = 0.0;
             self.target_y = 0.20;
             let lerp_sleep = 1.0 - (-5.0 * dt).exp();

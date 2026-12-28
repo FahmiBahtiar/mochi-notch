@@ -8,7 +8,7 @@ use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
 use mochi_winrt::native::{
-    VsCodeChatAction, get_cursor_pos, keep_topmost, trigger_vscode_chat_action, trim_working_set,
+    VsCodeChatAction, get_cursor_pos, keep_topmost, trigger_vscode_chat_action,
 };
 use mochi_winrt::watchers::{detect_fullscreen, is_session_locked};
 
@@ -18,8 +18,8 @@ use super::click::{
     KeyboardFocusOp, apply_keyboard_focus, exit_keyboard_mode, handle_click, open_settings_detached,
 };
 use super::present::{
-    hit_target_at, host_cursor_pos, is_mouse_button_down, render_and_present, sync_click_through,
-    sync_drag_approach, update_hover_watch_timer, update_main_timer,
+    hit_target_for_click, host_cursor_pos, is_mouse_button_down, render_and_present,
+    sync_click_through, sync_drag_approach, update_hover_watch_timer, update_main_timer,
 };
 use super::services::{spawn_pray_search, spawn_weather_search};
 use super::{TIMER_HOVER_WATCH, WindowHost};
@@ -45,6 +45,7 @@ pub(super) fn handle_wm_timer(
         }
         host.last_hover_cursor = cursor;
         host.last_hover_btn_down = btn_down;
+        host.last_cursor_move_at = Instant::now();
         sync_click_through(&mut host);
         if let Ok(mut app) = host.app.try_borrow_mut()
             && !app.needs_continuous_frames()
@@ -100,12 +101,6 @@ pub(super) fn handle_wm_timer(
             .map(|(x, y)| (f64::from(x), f64::from(y)));
         app.poll_idle_gaze(gaze_cursor);
     }
-    if app.expanded
-        && app.page == NotchPage::Media
-        && app.media_state.as_ref().is_some_and(|m| m.is_playing)
-    {
-        app.dirty = true;
-    }
     let dirty = app.dirty;
     drop(app);
     if dirty && !continuous {
@@ -115,15 +110,11 @@ pub(super) fn handle_wm_timer(
         if raw_cursor != host.last_hover_cursor || btn_down != host.last_hover_btn_down {
             host.last_hover_cursor = raw_cursor;
             host.last_hover_btn_down = btn_down;
+            host.last_cursor_move_at = Instant::now();
             sync_click_through(&mut host);
         }
     }
     update_main_timer(&mut host);
-    if !host.startup_trimmed && host.last_trim_at.elapsed() >= Duration::from_secs(5) {
-        host.startup_trimmed = true;
-        host.last_trim_at = Instant::now();
-        trim_working_set();
-    }
     LRESULT(0)
 }
 
@@ -148,6 +139,7 @@ pub(super) fn handle_wm_mousemove(
         }
         host.tracking_mouse = true;
     }
+    host.last_cursor_move_at = Instant::now();
     let scale = host.last_scale.max(0.5) as f32;
     let x = ((lparam.0 & 0xFFFF) as i16) as f32 / scale;
     let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / scale;
@@ -280,10 +272,11 @@ pub(super) fn handle_wm_lbuttondown(host_rc: &Rc<RefCell<WindowHost>>, lparam: L
     let Ok(mut host) = host_rc.try_borrow_mut() else {
         return LRESULT(0);
     };
+    host.last_cursor_move_at = Instant::now();
     let scale = host.last_scale.max(0.5) as f32;
     let x = ((lparam.0 & 0xFFFF) as i16) as f32 / scale;
     let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / scale;
-    let target = hit_target_at(&host, x, y);
+    let target = hit_target_for_click(&host, x, y);
     let Ok(mut app) = host.app.try_borrow_mut() else {
         return LRESULT(0);
     };
@@ -324,7 +317,7 @@ pub(super) fn handle_wm_lbuttonup(
         let scale = host.last_scale.max(0.5) as f32;
         let x = ((lparam.0 & 0xFFFF) as i16) as f32 / scale;
         let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / scale;
-        let mut target = hit_target_at(&host, x, y);
+        let mut target = hit_target_for_click(&host, x, y);
         if target != HoverTarget::SettingsBtn
             && host
                 .app

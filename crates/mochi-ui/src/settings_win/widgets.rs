@@ -21,6 +21,10 @@ pub(super) fn switch_row_height(st: &SettingsState, cw: f32, hint: Option<&str>)
     if h <= 20.0 { 60.0 } else { 74.0 }
 }
 
+pub(super) fn is_visible_band(st: &SettingsState, y: f32, h: f32) -> bool {
+    y + h >= st.view_top && y <= st.view_bottom
+}
+
 pub(super) fn draw_card_frame(
     st: &mut SettingsState,
     cx: f32,
@@ -32,6 +36,9 @@ pub(super) fn draw_card_frame(
 ) -> f32 {
     let rows_sum: f32 = row_heights.iter().sum();
     let total_h = 12.0 + rows_sum + extra_bottom;
+    if !is_visible_band(st, y, total_h) {
+        return total_h;
+    }
     let rect = RectF::new(cx, y, cw, total_h);
     st.surface.fill_rounded_rect(rect, 18.0, SURFACE_STEP);
     st.surface
@@ -55,6 +62,9 @@ pub(super) fn draw_switch_row(
     on: bool,
     act: SettingAction,
 ) {
+    if !is_visible_band(st, rect.y, rect.h) {
+        return;
+    }
     let RectF { x, y, w, h } = rect;
     let lw = (w - 60.0).max(40.0);
     if let Some(hint_text) = hint {
@@ -124,6 +134,9 @@ pub(super) fn draw_pill_row(
     btn_label: &str,
     act: SettingAction,
 ) {
+    if !is_visible_band(st, rect.y, rect.h) {
+        return;
+    }
     let RectF { x, y, w, h } = rect;
     let max_bw = (w * 0.48).max(120.0);
     let bw = (st
@@ -154,6 +167,9 @@ pub(super) fn draw_pill_btn_at(
     label: &str,
     act: SettingAction,
 ) {
+    if !is_visible_band(st, rect.y, rect.h) {
+        return;
+    }
     let hovered = st.hover_action.as_ref() == Some(&act);
     let r = rect.h / 2.0;
     st.surface
@@ -178,6 +194,9 @@ pub(super) fn draw_stepper_row(
     dec: SettingAction,
     inc: SettingAction,
 ) {
+    if !is_visible_band(st, rect.y, rect.h) {
+        return;
+    }
     let RectF { x, y, w, h } = rect;
     st.surface.draw_text(
         &st.factories,

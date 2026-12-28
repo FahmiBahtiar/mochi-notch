@@ -89,6 +89,16 @@ fn hits_are_usable_tracks_origin_geometry_and_motion() {
     // Mid-spring at the same geometry is still unusable: the rectangles belong to
     // a frame that is animating away.
     assert!(!hits_are_usable(&origin, 400.0, 64.0, (100, 50), 1.5, true));
+
+    // Regression: `HitMapOrigin::from_window` records DIP dimensions at HiDPI scales
+    // (125%, 150%, 200%) so `hits_are_usable` remains true on non-100% displays.
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        let hidpi_origin = HitMapOrigin::from_window(240, 0, 644.0, 238.0, scale);
+        assert!(
+            hits_are_usable(&hidpi_origin, 644.0, 238.0, (240, 0), scale, false),
+            "HiDPI origin must be usable at scale {scale}"
+        );
+    }
 }
 
 #[test]
@@ -269,6 +279,7 @@ fn offscreen_d2d_renders_custom_agent_marks_and_mochi_icon() {
         ("a2", "cursor"),
         ("a3", "codex"),
         ("a4", "copilot"),
+        ("a5", "antigravity"),
     ] {
         let req = serde_json::json!({
             "op": "set",

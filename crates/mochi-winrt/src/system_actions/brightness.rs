@@ -20,7 +20,89 @@ use windows_core::{BOOL, BSTR, PCWSTR};
 
 use crate::native::to_wide;
 
-pub(super) fn connect_wmi_root() -> Option<IWbemServices> {
+struct WmiBrightnessCache {
+    svc: IWbemServices,
+    in_sig: IWbemClassObject,
+    instance_paths: Vec<BSTR>,
+    method_bstr: BSTR,
+    p_timeout: Vec<u16>,
+    p_bright: Vec<u16>,
+}
+
+/// Stateful brightness backend that caches WMI metadata and DDC/CI ranges
+/// across slider drags so every step avoids redundant WMI/I2C queries.
+pub(super) struct BrightnessController {
+    source: Option<BrightnessSource>,
+    wmi_svc: Option<IWbemServices>,
+    wmi_cache: Option<WmiBrightnessCache>,
+    ddcci_ranges: Vec<(u32, u32)>,
+}
+
+impl BrightnessController {
+    pub(super) fn new() -> Self {
+        Self {
+            source: None,
+            wmi_svc: None,
+            wmi_cache: None,
+            ddcci_ranges: Vec::new(),
+        }
+    }
+
+    pub(super) fn probe_and_read(&mut self) -> (Option<u8>, BrightnessSource) {
+        if self.wmi_svc.is_none() {
+            self.wmi_svc = connect_wmi_root();
+        }
+        if let Some(ref svc) = self.wmi_svc
+            && let Some(v) = read_wmi_brightness(svc)
+        {
+            if self.wmi_cache.is_none() {
+                self.wmi_cache = build_wmi_cache(svc);
+            }
+            self.source = Some(BrightnessSource::Wmi);
+            return (Some(v), BrightnessSource::Wmi);
+        }
+        self.wmi_cache = None;
+        let (ddcci_val, ranges) = read_ddcci_brightness();
+        if let Some(v) = ddcci_val {
+            self.ddcci_ranges = ranges;
+            self.source = Some(BrightnessSource::DdcCi);
+            return (Some(v), BrightnessSource::DdcCi);
+        }
+        self.ddcci_ranges.clear();
+        self.source = Some(BrightnessSource::None);
+        (None, BrightnessSource::None)
+    }
+
+    pub(super) fn set(&mut self, level: u8) -> bool {
+        let level = clamp_brightness(level);
+        if self.source.is_none() {
+            let _ = self.probe_and_read();
+        }
+        match self.source {
+            Some(BrightnessSource::Wmi) => {
+                if let Some(ref cache) = self.wmi_cache
+                    && exec_wmi_brightness(cache, level)
+                {
+                    return true;
+                }
+                // Re-probe once in case WMI instance paths changed after monitor wake.
+                if let Some(ref svc) = self.wmi_svc {
+                    self.wmi_cache = build_wmi_cache(svc);
+                    if let Some(ref cache) = self.wmi_cache
+                        && exec_wmi_brightness(cache, level)
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            Some(BrightnessSource::DdcCi) => set_ddcci_brightness(level, &mut self.ddcci_ranges),
+            Some(BrightnessSource::None) | None => false,
+        }
+    }
+}
+
+fn connect_wmi_root() -> Option<IWbemServices> {
     // SAFETY: CoCreateInstance creates WbemLocator.
     let locator: IWbemLocator =
         unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }.ok()?;
@@ -52,28 +134,6 @@ pub(super) fn connect_wmi_root() -> Option<IWbemServices> {
         );
     }
     Some(svc)
-}
-
-pub(super) fn read_brightness(wmi_svc: Option<&IWbemServices>) -> (Option<u8>, BrightnessSource) {
-    if let Some(svc) = wmi_svc
-        && let Some(v) = read_wmi_brightness(svc)
-    {
-        return (Some(v), BrightnessSource::Wmi);
-    }
-    if let Some(v) = read_ddcci_brightness() {
-        return (Some(v), BrightnessSource::DdcCi);
-    }
-    (None, BrightnessSource::None)
-}
-
-pub(super) fn set_brightness_value(level: u8, wmi_svc: Option<&IWbemServices>) -> bool {
-    let level = clamp_brightness(level);
-    if let Some(svc) = wmi_svc
-        && set_wmi_brightness(svc, level)
-    {
-        return true;
-    }
-    set_ddcci_brightness(level)
 }
 
 fn read_wmi_brightness(svc: &IWbemServices) -> Option<u8> {
@@ -113,11 +173,11 @@ fn read_wmi_brightness(svc: &IWbemServices) -> Option<u8> {
     parsed.map(clamp_brightness)
 }
 
-fn set_wmi_brightness(svc: &IWbemServices, level: u8) -> bool {
+fn build_wmi_cache(svc: &IWbemServices) -> Option<WmiBrightnessCache> {
     let class_name = BSTR::from("WmiMonitorBrightnessMethods");
     let mut class_obj: Option<IWbemClassObject> = None;
     // SAFETY: Retrieving WMI class definition for `WmiMonitorBrightnessMethods`.
-    if unsafe {
+    unsafe {
         svc.GetObject(
             &class_name,
             WBEM_GENERIC_FLAG_TYPE(0),
@@ -126,17 +186,12 @@ fn set_wmi_brightness(svc: &IWbemServices, level: u8) -> bool {
             None,
         )
     }
-    .is_err()
-    {
-        return false;
-    }
-    let Some(class_obj) = class_obj else {
-        return false;
-    };
+    .ok()?;
+    let class_obj = class_obj?;
     let method_w = to_wide("WmiSetBrightness");
     let mut in_sig: Option<IWbemClassObject> = None;
     // SAFETY: Retrieving input parameter signature for `WmiSetBrightness`.
-    if unsafe {
+    unsafe {
         class_obj.GetMethod(
             PCWSTR(method_w.as_ptr()),
             0,
@@ -144,67 +199,23 @@ fn set_wmi_brightness(svc: &IWbemServices, level: u8) -> bool {
             std::ptr::null_mut(),
         )
     }
-    .is_err()
-    {
-        return false;
-    }
-    let Some(in_sig) = in_sig else {
-        return false;
-    };
-    // SAFETY: Spawning input parameter instance.
-    let Ok(in_params) = (unsafe { in_sig.SpawnInstance(0) }) else {
-        return false;
-    };
-
-    let timeout_var = VARIANT {
-        Anonymous: windows::Win32::System::Variant::VARIANT_0 {
-            Anonymous: core::mem::ManuallyDrop::new(VARIANT_0_0 {
-                vt: VT_I4,
-                Anonymous: VARIANT_0_0_0 { lVal: 0 },
-                ..Default::default()
-            }),
-        },
-    };
-    let bright_var = VARIANT {
-        Anonymous: windows::Win32::System::Variant::VARIANT_0 {
-            Anonymous: core::mem::ManuallyDrop::new(VARIANT_0_0 {
-                vt: VT_UI1,
-                Anonymous: VARIANT_0_0_0 { bVal: level },
-                ..Default::default()
-            }),
-        },
-    };
-    let p_timeout = to_wide("Timeout");
-    let p_bright = to_wide("Brightness");
-    // SAFETY: Setting `Timeout` and `Brightness` parameters on `in_params`.
-    let put_ok = unsafe {
-        in_params
-            .Put(PCWSTR(p_timeout.as_ptr()), 0, &raw const timeout_var, 0)
-            .is_ok()
-            && in_params
-                .Put(PCWSTR(p_bright.as_ptr()), 0, &raw const bright_var, 0)
-                .is_ok()
-    };
-    if !put_ok {
-        return false;
-    }
+    .ok()?;
+    let in_sig = in_sig?;
 
     let wql = BSTR::from("WQL");
     let query = BSTR::from("SELECT __PATH FROM WmiMonitorBrightnessMethods");
     // SAFETY: Querying WMI brightness method instances.
-    let Ok(enumerator) = (unsafe {
+    let enumerator = unsafe {
         svc.ExecQuery(
             &wql,
             &query,
             WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0),
             None,
         )
-    }) else {
-        return false;
-    };
+    }
+    .ok()?;
     let path_prop = to_wide("__PATH");
-    let method_bstr = BSTR::from("WmiSetBrightness");
-    let mut any_ok = false;
+    let mut instance_paths = Vec::new();
     loop {
         let mut objs: [Option<IWbemClassObject>; 1] = [None];
         let mut returned = 0u32;
@@ -228,15 +239,73 @@ fn set_wmi_brightness(svc: &IWbemServices, level: u8) -> bool {
         unsafe {
             let _ = VariantClear(&raw mut path_var);
         }
-        if inst_path.is_empty() {
-            continue;
+        if !inst_path.is_empty() {
+            instance_paths.push(BSTR::from(inst_path));
         }
-        let inst_bstr = BSTR::from(inst_path);
-        // SAFETY: Invoking `WmiSetBrightness` on the WMI instance.
+    }
+    if instance_paths.is_empty() {
+        return None;
+    }
+
+    Some(WmiBrightnessCache {
+        svc: svc.clone(),
+        in_sig,
+        instance_paths,
+        method_bstr: BSTR::from("WmiSetBrightness"),
+        p_timeout: to_wide("Timeout"),
+        p_bright: to_wide("Brightness"),
+    })
+}
+
+fn exec_wmi_brightness(cache: &WmiBrightnessCache, level: u8) -> bool {
+    // SAFETY: Spawning input parameter instance from cached method signature.
+    let Ok(in_params) = (unsafe { cache.in_sig.SpawnInstance(0) }) else {
+        return false;
+    };
+
+    let timeout_var = VARIANT {
+        Anonymous: windows::Win32::System::Variant::VARIANT_0 {
+            Anonymous: core::mem::ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_I4,
+                Anonymous: VARIANT_0_0_0 { lVal: 0 },
+                ..Default::default()
+            }),
+        },
+    };
+    let bright_var = VARIANT {
+        Anonymous: windows::Win32::System::Variant::VARIANT_0 {
+            Anonymous: core::mem::ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_UI1,
+                Anonymous: VARIANT_0_0_0 { bVal: level },
+                ..Default::default()
+            }),
+        },
+    };
+    // SAFETY: Setting `Timeout` and `Brightness` parameters on `in_params`.
+    let put_ok = unsafe {
+        in_params
+            .Put(
+                PCWSTR(cache.p_timeout.as_ptr()),
+                0,
+                &raw const timeout_var,
+                0,
+            )
+            .is_ok()
+            && in_params
+                .Put(PCWSTR(cache.p_bright.as_ptr()), 0, &raw const bright_var, 0)
+                .is_ok()
+    };
+    if !put_ok {
+        return false;
+    }
+
+    let mut any_ok = false;
+    for inst_bstr in &cache.instance_paths {
+        // SAFETY: Invoking `WmiSetBrightness` on cached WMI instance path.
         if unsafe {
-            svc.ExecMethod(
-                &inst_bstr,
-                &method_bstr,
+            cache.svc.ExecMethod(
+                inst_bstr,
+                &cache.method_bstr,
                 WBEM_GENERIC_FLAG_TYPE(0),
                 None,
                 &in_params,
@@ -279,7 +348,9 @@ fn collect_hmonitors() -> Vec<HMONITOR> {
     list
 }
 
-fn read_ddcci_brightness() -> Option<u8> {
+fn read_ddcci_brightness() -> (Option<u8>, Vec<(u32, u32)>) {
+    let mut found = None;
+    let mut ranges = Vec::new();
     for hmon in collect_hmonitors() {
         let mut count = 0u32;
         // SAFETY: Querying physical monitor count for `hmon`.
@@ -293,7 +364,6 @@ fn read_ddcci_brightness() -> Option<u8> {
         if unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, &mut mons) }.is_err() {
             continue;
         }
-        let mut found = None;
         for m in &mons {
             let mut min_b = 0u32;
             let mut cur_b = 0u32;
@@ -309,25 +379,31 @@ fn read_ddcci_brightness() -> Option<u8> {
             } != 0
                 && max_b > min_b
             {
-                let pct = (((cur_b.saturating_sub(min_b)) as f64 / (max_b - min_b) as f64) * 100.0)
-                    .round() as u8;
-                found = Some(clamp_brightness(pct));
-                break;
+                ranges.push((min_b, max_b));
+                if found.is_none() {
+                    let pct = (((cur_b.saturating_sub(min_b)) as f64 / (max_b - min_b) as f64)
+                        * 100.0)
+                        .round() as u8;
+                    found = Some(clamp_brightness(pct));
+                }
+            } else {
+                ranges.push((0, 0));
             }
         }
         // SAFETY: Destroying physical monitor handles returned by `GetPhysicalMonitorsFromHMONITOR`.
         unsafe {
             let _ = DestroyPhysicalMonitors(&mons);
         }
-        if found.is_some() {
-            return found;
-        }
     }
-    None
+    (found, ranges)
 }
 
-fn set_ddcci_brightness(level: u8) -> bool {
+fn set_ddcci_brightness(level: u8, cached_ranges: &mut Vec<(u32, u32)>) -> bool {
     let mut any_ok = false;
+    let mut mon_idx = 0usize;
+    let mut probed_new = Vec::new();
+    let use_cache = !cached_ranges.is_empty();
+
     for hmon in collect_hmonitors() {
         let mut count = 0u32;
         // SAFETY: Querying physical monitor count for `hmon`.
@@ -342,20 +418,33 @@ fn set_ddcci_brightness(level: u8) -> bool {
             continue;
         }
         for m in &mons {
-            let mut min_b = 0u32;
-            let mut cur_b = 0u32;
-            let mut max_b = 0u32;
-            // SAFETY: Querying DDC/CI brightness range before setting scaled value.
-            if unsafe {
-                GetMonitorBrightness(
-                    m.hPhysicalMonitor,
-                    &raw mut min_b,
-                    &raw mut cur_b,
-                    &raw mut max_b,
-                )
-            } != 0
-                && max_b > min_b
-            {
+            let range = if use_cache && mon_idx < cached_ranges.len() {
+                cached_ranges[mon_idx]
+            } else {
+                let mut min_b = 0u32;
+                let mut cur_b = 0u32;
+                let mut max_b = 0u32;
+                // SAFETY: Querying DDC/CI brightness range when not yet cached.
+                let r = if unsafe {
+                    GetMonitorBrightness(
+                        m.hPhysicalMonitor,
+                        &raw mut min_b,
+                        &raw mut cur_b,
+                        &raw mut max_b,
+                    )
+                } != 0
+                    && max_b > min_b
+                {
+                    (min_b, max_b)
+                } else {
+                    (0, 0)
+                };
+                probed_new.push(r);
+                r
+            };
+            mon_idx += 1;
+            let (min_b, max_b) = range;
+            if max_b > min_b {
                 let target = min_b
                     + (((f64::from(level) / 100.0) * f64::from(max_b - min_b)).round() as u32);
                 // SAFETY: Setting DDC/CI brightness on physical monitor handle.
@@ -368,6 +457,9 @@ fn set_ddcci_brightness(level: u8) -> bool {
         unsafe {
             let _ = DestroyPhysicalMonitors(&mons);
         }
+    }
+    if !use_cache && !probed_new.is_empty() {
+        *cached_ranges = probed_new;
     }
     any_ok
 }

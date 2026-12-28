@@ -46,6 +46,12 @@ pub(super) const CODEX_EVENTS: [(&str, u64); 6] = [
     ("SessionEnd", 2),
 ];
 
+pub(super) const ANTIGRAVITY_FLAT_EVENTS: [(&str, u64); 3] =
+    [("SessionStart", 5), ("PreInvocation", 5), ("Stop", 5)];
+
+pub(super) const ANTIGRAVITY_GROUPED_EVENTS: [(&str, u64); 2] =
+    [("PreToolUse", 5), ("PostToolUse", 5)];
+
 pub(super) fn has_plugin(root: &Map<String, Value>) -> bool {
     root.get("enabledPlugins")
         .and_then(Value::as_object)
@@ -284,6 +290,142 @@ pub(super) fn set_copilot_flat(
                 "type": "command",
                 "command": command,
                 "timeout": timeout,
+            }));
+        }
+    }
+}
+
+fn antigravity_event_has_ours(list: &Value) -> bool {
+    let Some(arr) = list.as_array() else {
+        return false;
+    };
+    arr.iter().any(|item| {
+        if let Some(hs) = item.get("hooks").and_then(Value::as_array) {
+            hs.iter().any(|h| is_ours(h, "antigravity"))
+        } else {
+            is_ours(item, "antigravity")
+        }
+    })
+}
+
+pub(super) fn has_antigravity_ours(root: &Map<String, Value>) -> bool {
+    root.values().any(|spec| {
+        let Some(obj) = spec.as_object() else {
+            return false;
+        };
+        if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return false;
+        }
+        obj.values().any(antigravity_event_has_ours)
+    })
+}
+
+pub(super) fn antigravity_needs_upgrade(root: &Map<String, Value>, expected: &str) -> bool {
+    root.values().any(|spec| {
+        let Some(obj) = spec.as_object() else {
+            return false;
+        };
+        if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return false;
+        }
+        obj.values().any(|list| {
+            list.as_array().is_some_and(|arr| {
+                arr.iter().any(|item| {
+                    if let Some(hs) = item.get("hooks").and_then(Value::as_array) {
+                        hs.iter().any(|h| {
+                            is_ours(h, "antigravity")
+                                && h.get("command").and_then(Value::as_str) != Some(expected)
+                        })
+                    } else {
+                        is_ours(item, "antigravity")
+                            && item.get("command").and_then(Value::as_str) != Some(expected)
+                    }
+                })
+            })
+        })
+    })
+}
+
+pub(super) fn set_antigravity(root: &mut Map<String, Value>, on: bool, command: &str) {
+    let spec_keys: Vec<String> = root.keys().cloned().collect();
+    for spec_name in spec_keys {
+        let mut removed_any = false;
+        let mut has_remaining_events = false;
+        if let Some(Value::Object(spec)) = root.get_mut(&spec_name) {
+            let event_keys: Vec<String> = spec.keys().cloned().collect();
+            for ev in event_keys {
+                if let Some(Value::Array(items)) = spec.get_mut(&ev) {
+                    let before = items.len();
+                    for item in items.iter_mut() {
+                        if let Some(Value::Array(hs)) = item.get_mut("hooks") {
+                            let h_before = hs.len();
+                            hs.retain(|h| !is_ours(h, "antigravity"));
+                            if hs.len() != h_before {
+                                removed_any = true;
+                            }
+                        }
+                    }
+                    items.retain(|item| {
+                        if let Some(hs) = item.get("hooks").and_then(Value::as_array) {
+                            !hs.is_empty()
+                        } else {
+                            !is_ours(item, "antigravity")
+                        }
+                    });
+                    if items.len() != before {
+                        removed_any = true;
+                    }
+                }
+                if spec
+                    .get(&ev)
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
+                    spec.remove(&ev);
+                }
+            }
+            has_remaining_events = spec.values().any(Value::is_array);
+        }
+        if !has_remaining_events && (removed_any || spec_name == "mochi") {
+            root.remove(&spec_name);
+        }
+    }
+    if !on {
+        return;
+    }
+    let target = root
+        .entry("mochi".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(spec_obj) = target.as_object_mut() else {
+        return;
+    };
+    if spec_obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+        spec_obj.remove("enabled");
+    }
+    for &(name, timeout) in &ANTIGRAVITY_FLAT_EVENTS {
+        let handlers = spec_obj
+            .entry(name.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = handlers.as_array_mut() {
+            arr.push(json!({
+                "type": "command",
+                "command": command,
+                "timeout": timeout,
+            }));
+        }
+    }
+    for &(name, timeout) in &ANTIGRAVITY_GROUPED_EVENTS {
+        let groups = spec_obj
+            .entry(name.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = groups.as_array_mut() {
+            arr.push(json!({
+                "matcher": "*",
+                "hooks": [{
+                    "type": "command",
+                    "command": command,
+                    "timeout": timeout,
+                }],
             }));
         }
     }

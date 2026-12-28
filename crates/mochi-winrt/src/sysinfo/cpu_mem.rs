@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::mem::size_of;
 
 use mochi_system::telemetry::{BatteryTelemetry, CpuTelemetry, MemoryTelemetry, clamp_pct};
@@ -213,7 +212,7 @@ pub(super) fn sample_cpu_and_memory(
     mem_static: &MemoryStatic,
     total_cpu_pct: f32,
     perf_pct: Option<f32>,
-    per_core_map: &HashMap<String, f32>,
+    per_core_pct: Vec<f32>,
 ) -> (CpuTelemetry, MemoryTelemetry) {
     let mut perf = PERFORMANCE_INFORMATION {
         cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
@@ -232,21 +231,6 @@ pub(super) fn sample_cpu_and_memory(
     let current_mhz = cpu_static.base_mhz.and_then(|base| {
         perf_pct.map(|p| ((f64::from(base) * f64::from(p)) / 100.0).round() as u32)
     });
-
-    let mut per_core: Vec<(u32, f32)> = per_core_map
-        .iter()
-        .filter_map(|(inst, &val)| {
-            if inst.eq_ignore_ascii_case("_Total") || inst.contains("_Total") {
-                return None;
-            }
-            let (grp, idx) = inst.split_once(',')?;
-            let g = grp.trim().parse::<u32>().ok()?;
-            let c = idx.trim().parse::<u32>().ok()?;
-            Some((g * 1024 + c, clamp_pct(val)))
-        })
-        .collect();
-    per_core.sort_by_key(|&(k, _)| k);
-    let per_core_pct: Vec<f32> = per_core.into_iter().map(|(_, v)| v).collect();
 
     // SAFETY: GetTickCount64 has no preconditions.
     let uptime_secs = unsafe { GetTickCount64() } / 1000;
